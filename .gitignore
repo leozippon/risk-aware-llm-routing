@@ -1,0 +1,13 @@
+*.pkl
+__pycache__/
+.vscode/
+dataset/
+graphs/
+latex2sympy2_extended/
+legacy/
+logs/
+Math-Verify-main/
+ppo_results/
+predictor/
+raw_data/
+vllm_serving/
