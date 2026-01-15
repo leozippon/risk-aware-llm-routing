@@ -118,8 +118,8 @@ def main(**kwargs):
 
     tokenizer = AutoTokenizer.from_pretrained(os.path.join(config.model_path, config.default_model))
     results = []
-    with open("dataset/mixture_dataset.pkl", "rb") as f:
-        mixed_data = pickle.load(f) * 15
+    with open("dataset/mixture_datasets.pkl", "rb") as f:
+        mixed_data = pickle.load(f) * 50
         random.shuffle(mixed_data)
 
     class MixedDataset(Dataset):
@@ -134,7 +134,7 @@ def main(**kwargs):
 
     dataset = MixedDataset(mixed_data)
     
-    bsz = 8
+    bsz = 12
     
     dataloader = DataLoader(
         dataset,
@@ -160,19 +160,19 @@ def main(**kwargs):
     results_df = pd.DataFrame(results)
     results_df.to_pickle(os.path.join(out_path, 'results.pkl'))
 
-    if config.evaluate:
-        mmlu_pro_df = evaluate_mmlu_pro(
-            results_df[results_df["task"]=="mmlu_pro"]
-        )
-        lcb_code_gen_df = evaluate_lcb_code_gen(
-            results_df[results_df["task"]=="lcb_code_gen"],
-            config
-        )
-        math_500_df = evaluate_math_500(
-            results_df[results_df["task"]=="math_500"]
-        )
+    # if config.evaluate:
+    #     mmlu_pro_df = evaluate_mmlu_pro(
+    #         results_df[results_df["task"]=="mmlu_pro"]
+    #     )
+    #     lcb_code_gen_df = evaluate_lcb_code_gen(
+    #         results_df[results_df["task"]=="lcb_code_gen"],
+    #         config
+    #     )
+    #     math_500_df = evaluate_math_500(
+    #         results_df[results_df["task"]=="math_500"]
+    #     )
         
-        results_df = pd.concat([mmlu_pro_df, lcb_code_gen_df, math_500_df], ignore_index=True).to_pickle(os.path.join(out_path, 'evaluated_results.pkl'))
+    #     results_df = pd.concat([mmlu_pro_df, lcb_code_gen_df, math_500_df], ignore_index=True).to_pickle(os.path.join(out_path, 'evaluated_results.pkl'))
 
 
 if __name__ == "__main__":
