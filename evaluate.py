@@ -35,7 +35,7 @@ def main(**kwargs):
     os.environ['TOKENIZERS_PARALLELISM'] = 'false'
     os.environ["CUDA_VISIBLE_DEVICES"] = config.device
 
-    out_path = 'raw_data/mixed_data_all'
+    out_path = 'raw_data/predictor_dataset_3b'
 
     results_df = pd.read_pickle(os.path.join(out_path, 'results.pkl'))
 

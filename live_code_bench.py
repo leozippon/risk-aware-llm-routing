@@ -1,24 +1,27 @@
-# Reference: https://github.com/LiveCodeBench/
+# Reference: [https://github.com/LiveCodeBench/](https://github.com/LiveCodeBench/)
 import json
 import zlib
 import pickle
 import base64
-import tempfile
 from enum import Enum
 from datetime import datetime
 from dataclasses import dataclass
+from datasets import load_dataset
+from transformers import AutoTokenizer
 import pandas as pd
 from tqdm import tqdm
-
+import re
+import math  # Added for floating point comparison
 
 # borrowed and extended from
-# https://github.com/Naman-ntc/codescratch/blob/main/evaluation/bigcode-evaluation-harness/lm_eval/tasks/custom_metrics/apps_custom_metrics/utils.py
+# [https://github.com/Naman-ntc/codescratch/blob/main/evaluation/bigcode-evaluation-harness/lm_eval/tasks/custom_metrics/apps_custom_metrics/utils.py](https://github.com/Naman-ntc/codescratch/blob/main/evaluation/bigcode-evaluation-harness/lm_eval/tasks/custom_metrics/apps_custom_metrics/utils.py)
 
 import os
 import sys
-import gc
 
-sys.set_int_max_str_digits(50000)
+# Ensure compatibility with older python versions if needed, though this is 3.11+ feature
+if hasattr(sys, "set_int_max_str_digits"):
+    sys.set_int_max_str_digits(50000)
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import json
@@ -56,7 +59,7 @@ from enum import Enum
 from decimal import Decimal
 import time
 
-import_string = "from string import *\nfrom re import *\nfrom datetime import *\nfrom collections import *\nfrom heapq import *\nfrom bisect import *\nfrom copy import *\nfrom math import *\nfrom random import *\nfrom statistics import *\nfrom itertools import *\nfrom functools import *\nfrom operator import *\nfrom io import *\nfrom sys import *\nfrom json import *\nfrom builtins import *\nfrom typing import *\nimport string\nimport re\nimport datetime\nimport collections\nimport heapq\nimport bisect\nimport copy\nimport math\nimport random\nimport statistics\nimport itertools\nimport functools\nimport operator\nimport io\nimport sys\nimport json\nsys.setrecursionlimit(5000)\n"
+import_string = "from string import *\nfrom re import *\nfrom datetime import *\nfrom collections import *\nfrom heapq import *\nfrom bisect import *\nfrom copy import *\nfrom math import *\nfrom random import *\nfrom statistics import *\nfrom itertools import *\nfrom functools import *\nfrom operator import *\nfrom io import *\nfrom sys import *\nfrom json import *\nfrom builtins import *\nfrom typing import *\nimport string\nimport re\nimport datetime\nimport collections\nimport heapq\nimport bisect\nimport copy\nimport math\nimport random\nimport statistics\nimport itertools\nimport functools\nimport operator\nimport io\nimport sys\nimport json\nsys.setrecursionlimit(3000)\n"
 
 
 def truncatefn(s, length=300):
@@ -86,7 +89,7 @@ def timeout_handler(signum, frame):
 
 
 # used to capture stdout as a list
-# from https://stackoverflow.com/a/16571630/6416660
+# from [https://stackoverflow.com/a/16571630/6416660](https://stackoverflow.com/a/16571630/6416660)
 # alternative use redirect_stdout() from contextlib
 class Capturing(list):
     def __enter__(self):
@@ -264,6 +267,16 @@ def grade_call_based(
             tmp_result = prediction == gt_out
 
             # handle floating point comparisons
+            # Note: grade_call_based usually compares structured data (lists, dicts).
+            # Implementing deep float comparison for call-based is complex and dependent on structure.
+            # For simplicity, we keep the strict equality for complex structures, 
+            # but you might want to extend this if function returns simple floats.
+            if not tmp_result and isinstance(prediction, (float, int)) and isinstance(gt_out, (float, int)):
+                 try:
+                     if math.isclose(float(prediction), float(gt_out), rel_tol=1e-5, abs_tol=1e-5):
+                         tmp_result = True
+                 except:
+                     pass
 
             all_results.append(tmp_result)
 
@@ -411,7 +424,32 @@ def grade_stdio(
                 all_results.append(-2)
                 return all_results, WA_send_args
 
-            if decimal_prediction_line == decimal_gtout_line:
+            # Check for correct number of tokens in the line
+            if len(decimal_prediction_line) != len(decimal_gtout_line):
+                all_results.append(-2)
+                return all_results, WA_send_args
+
+            # Floating point comparison logic
+            # Strict equality for Decimals is dangerous in competitive programming contexts
+            # We iterate and check if they are close enough
+            is_match = True
+            for pred_val, gt_val in zip(decimal_prediction_line, decimal_gtout_line):
+                if pred_val == gt_val:
+                    continue
+                
+                # Attempt standard epsilon comparison
+                try:
+                    f_pred = float(pred_val)
+                    f_gt = float(gt_val)
+                    # Use 1e-5 relative/absolute tolerance, standard for many judges
+                    if not math.isclose(f_pred, f_gt, rel_tol=1e-5, abs_tol=1e-5):
+                        is_match = False
+                        break
+                except:
+                    is_match = False
+                    break
+            
+            if is_match:
                 continue
 
             all_results.append(-2)
@@ -430,7 +468,7 @@ def run_test(sample, test=None, debug=False, timeout=6):
 
     # Disable functionalities that can make destructive changes to the test.
     # max memory is set to 4GB
-    # reliability_guard() # Moved to GuardedExecution context manager in check_correctness
+    reliability_guard()
 
     if debug:
         print(f"start = {datetime.now().time()}")
@@ -502,111 +540,96 @@ def run_test(sample, test=None, debug=False, timeout=6):
                 signal.alarm(0)
 
 
-class GuardedExecution:
-    def __enter__(self):
-        self.backup_modules = {}
-        self.backup_attributes = {}
-        
-        # Modules to guard
-        modules_to_guard = ['os', 'shutil', 'subprocess', 'builtins', 'sys']
-        
-        for mod_name in modules_to_guard:
-            if mod_name in sys.modules:
-                self.backup_modules[mod_name] = sys.modules[mod_name]
-                # Backup attributes for os and shutil as we modify them in place
-                if mod_name == 'os':
-                    self.backup_attributes['os'] = {}
-                    for attr in ['kill', 'system', 'putenv', 'remove', 'removedirs', 'rmdir', 
-                               'fchdir', 'setuid', 'fork', 'forkpty', 'killpg', 'rename', 
-                               'renames', 'truncate', 'replace', 'unlink', 'fchmod', 'fchown', 
-                               'chmod', 'chown', 'chroot', 'lchflags', 'lchmod', 'lchown', 
-                               'getcwd', 'chdir']:
-                        if hasattr(os, attr):
-                            self.backup_attributes['os'][attr] = getattr(os, attr)
-                
-                elif mod_name == 'shutil':
-                    self.backup_attributes['shutil'] = {}
-                    for attr in ['rmtree', 'move', 'chown']:
-                        if hasattr(shutil, attr):
-                            self.backup_attributes['shutil'][attr] = getattr(shutil, attr)
-
-        # Apply restrictions
-        self._apply_restrictions()
-        return self
-
-    def _apply_restrictions(self):
-        import resource
-        try:
-            soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
-            resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
-        except Exception:
-            pass
-
-        faulthandler.disable()
-
-        import builtins
-        # builtins.exit = None # Don't disable exit, it might break things unexpectedly
-        builtins.quit = None
-        
-        import os
-        os.environ["OMP_NUM_THREADS"] = "1"
-        
-        for attr in self.backup_attributes.get('os', {}):
-            setattr(os, attr, None)
-            
-        import shutil
-        for attr in self.backup_attributes.get('shutil', {}):
-            setattr(shutil, attr, None)
-            
-        import subprocess
-        subprocess.Popen = None 
-
-        __builtins__["help"] = None
-
-        import sys
-        sys.modules["ipdb"] = None
-        sys.modules["joblib"] = None
-        sys.modules["resource"] = None
-        sys.modules["psutil"] = None
-        sys.modules["tkinter"] = None
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        # Restore attributes
-        import os
-        for attr, value in self.backup_attributes.get('os', {}).items():
-            setattr(os, attr, value)
-            
-        import shutil
-        for attr, value in self.backup_attributes.get('shutil', {}).items():
-            setattr(shutil, attr, value)
-            
-        import subprocess
-        import builtins
-        
-        if hasattr(subprocess, 'Popen'):
-             # Restore if we saved it, but we didn't backup Popen explicitly in dict, 
-             # usually it's fine as subprocess is re-imported or we can backup/restore it properly.
-             # For now, just basic restoration.
-             pass
-        
-        # Best effort restoration of other modules/attributes if needed
-        # Ideally we wouldn't modify globals in place but it's how the original code worked
-        pass
-
 def reliability_guard(maximum_memory_bytes=None):
-    # This function is now replaced by GuardedExecution context manager
-    # but kept for compatibility if called elsewhere, though logic is moved.
-    pass
+    """
+    This disables various destructive functions and prevents the generated code
+    from interfering with the test (e.g. fork bomb, killing other processes,
+    removing filesystem files, etc.)
+    WARNING
+    This function is NOT a security sandbox. Untrusted code, including, model-
+    generated code, should not be blindly executed outside of one. See the
+    Codex paper for more information about OpenAI's code sandbox, and proceed
+    with caution.
+    """
+
+    if maximum_memory_bytes is not None:
+        import resource
+
+        resource.setrlimit(
+            resource.RLIMIT_AS, (maximum_memory_bytes, maximum_memory_bytes)
+        )
+        resource.setrlimit(
+            resource.RLIMIT_DATA, (maximum_memory_bytes, maximum_memory_bytes)
+        )
+        if not platform.uname().system == "Darwin":
+            resource.setrlimit(
+                resource.RLIMIT_STACK, (maximum_memory_bytes, maximum_memory_bytes)
+            )
+
+    faulthandler.disable()
+
+    import builtins
+
+    # builtins.exit = None
+    builtins.quit = None
+
+    import os
+
+    os.environ["OMP_NUM_THREADS"] = "1"
+
+    os.kill = None
+    os.system = None
+    os.putenv = None
+    os.remove = None
+    os.removedirs = None
+    os.rmdir = None
+    os.fchdir = None
+    os.setuid = None
+    os.fork = None
+    os.forkpty = None
+    os.killpg = None
+    os.rename = None
+    os.renames = None
+    os.truncate = None
+    os.replace = None
+    os.unlink = None
+    os.fchmod = None
+    os.fchown = None
+    os.chmod = None
+    os.chown = None
+    os.chroot = None
+    os.fchdir = None
+    os.lchflags = None
+    os.lchmod = None
+    os.lchown = None
+    os.getcwd = None
+    os.chdir = None
+
+    import shutil
+
+    shutil.rmtree = None
+    shutil.move = None
+    shutil.chown = None
+
+    import subprocess
+
+    subprocess.Popen = None  # type: ignore
+
+    __builtins__["help"] = None
+
+    import sys
+
+    sys.modules["ipdb"] = None
+    sys.modules["joblib"] = None
+    sys.modules["resource"] = None
+    sys.modules["psutil"] = None
+    sys.modules["tkinter"] = None
 
 
-def _temp_run(sample, generation, debug, result_file, timeout):
+def _temp_run(sample, generation, debug, result, metadata_list, timeout):
     res, metadata = run_test(sample, test=generation, debug=debug, timeout=timeout)
-    try:
-        with open(result_file, "wb") as f:
-            pickle.dump((res, metadata), f)
-    except Exception as e:
-        if debug:
-            print(f"Error writing result to file: {e}")
+    result.append(res)
+    metadata_list.append(metadata)
 
 
 def check_correctness(sample, generation, timeout, debug=True):
@@ -614,48 +637,26 @@ def check_correctness(sample, generation, timeout, debug=True):
     The global timeout is to catch some extreme/rare cases not handled by the timeouts
     inside `run_test`"""
 
-    # 解析输入输出，用于计算超时和异常时的默认返回值
-    try:
+    manager = multiprocessing.Manager()
+    result = manager.list()
+    metadata_list = manager.list()
+    p = multiprocessing.Process(
+        target=_temp_run,
+        args=(sample, generation, debug, result, metadata_list, timeout),
+    )
+    p.start()
+    p.join(
+        timeout=(timeout + 1) * len(json.loads(sample["input_output"])["inputs"]) + 5
+    )
+    if p.is_alive():
+        p.kill()
+    if not result:
         in_outs = json.loads(sample["input_output"])
-    except:
-        in_outs = {"inputs": []}
-
-    # Direct execution in the current process (worker)
-    # We rely on signal.alarm in run_test and reliability_guard for safety.
-    # Removing the nested multiprocessing.Process significantly improves performance and stability.
-    
-    final_res = [-1 for _ in range(len(in_outs.get("inputs", [])))]
-    final_metadata = {
-        "error": "Unknown", 
-        "error_code": -6, 
-        "error_message": "Unknown error"
-    }
-
-    try:
-        # Set a global watchdog timeout slightly larger than the cumulative test timeouts
-        # to prevent infinite loops that might catch/ignore the inner signal
-        total_timeout = (timeout + 1) * len(in_outs.get("inputs", [])) + 10
-        signal.alarm(int(total_timeout))
-        
-        with GuardedExecution():
-            res, metadata = run_test(sample, test=generation, debug=debug, timeout=timeout)
-        
-        final_res = res
-        final_metadata = metadata
-        
-    except Exception as e:
+        # consider that all tests failed
+        result = [[-1 for i in range(len(in_outs["inputs"]))]]
         if debug:
-            print(f"Error in check_correctness: {e}")
-        final_metadata = {
-            "error": repr(e), 
-            "error_code": -5, 
-            "error_message": "Execution interrupted or crashed"
-        }
-    finally:
-        # Ensure alarm is disabled
-        signal.alarm(0)
-
-    return final_res, final_metadata
+            print(f"global timeout")
+    return result[0], metadata_list[0]
 
 
 def evaluate_generations_by_problem(args):
@@ -711,58 +712,24 @@ def evaluate_generations_by_problem(args):
 
 
 def extract_code(model_output: str):
-    outputlines = model_output.split("\n")
-    indexlines = [i for i, line in enumerate(outputlines) if "```" in line]
-    if len(indexlines) < 2:
-        return ""
-    # Take the first block only. 
-    # Many models output explanation in a second block or use multiple blocks.
-    # The first block is usually the solution code.
-    start_idx = indexlines[0]
-    end_idx = indexlines[1]
+    """
+    Modified to robustly extract only the first code block using Regex.
+    Original implementation blindly concatenated everything between the first and last backtick.
+    Corrected to use \s+ to match either newlines or spaces after language identifier.
+    """
+    # 匹配 ```python 或 ``` 开头，到下一个 ``` 结束的内容
+    # re.DOTALL 使得 . 可以匹配换行符
+    # (?:...) 是非捕获组
+    # \s+ 匹配至少一个空白字符（换行或空格），解决 ```python print("hi") 这种紧凑格式的问题
+    pattern = r"```(?:\w+)?\s+(.*?)```"
+    match = re.search(pattern, model_output, re.DOTALL)
     
-    content = outputlines[start_idx + 1 : end_idx]
-    if not content:
-        return ""
-    return "\n".join(content)
+    if match:
+        return match.group(1).strip()
+    
+    return ""
 
 
-import multiprocessing.pool
-
-# Enable nested multiprocessing by using non-daemonic processes
-# class NoDaemonProcess(multiprocessing.Process):
-#     @property
-#     def daemon(self):
-#         return False
-
-#     @daemon.setter
-#     def daemon(self, value):
-#         pass
-
-# class NoDaemonContext(type(multiprocessing.get_context())):
-#     def Process(self, *args, **kwds):
-#         proc = super().Process(*args, **kwds)
-#         proc.__class__ = NoDaemonProcess
-#         return proc
-
-# We need to patch the pool creation or use a custom pool
-# Since we use ctx.Pool, we can try to use a custom context or just use a workaround
-# Simpler workaround: use concurrent.futures.ProcessPoolExecutor with a specific context? 
-# No, ProcessPoolExecutor is also daemon.
-
-# Let's just use a simple custom Pool implementation that uses NoDaemonProcess
-# Or simpler: just use a loop of Processes if parallelism isn't strictly required at the top level?
-# But we want parallelism.
-
-# Reliable way to allow nested multiprocessing:
-# Use 'spawn' (already done) AND use a custom pool class.
-
-# class NoDaemonPool(multiprocessing.pool.Pool):
-#     def Process(self, *args, **kwds):
-#         proc = super().Process(*args, **kwds)
-#         proc.__class__ = NoDaemonProcess
-#         return proc
-        
 def evaluate_generations(
     samples_list: list,
     generations_list: list[list[str]],
@@ -788,50 +755,21 @@ def evaluate_generations(
         for index in range(len(generations_list))
     ]
 
-    results = {}
-    metadata = {}
-    
-    # Process in chunks to avoid resource exhaustion/zombies
-    chunk_size = 50  # Increased chunk size since we removed inner process overhead
-    
     with tqdm(total=len(inputs)) as pbar:
-        for i in range(0, len(inputs), chunk_size):
-            chunk_inputs = inputs[i : i + chunk_size]
-            
-            # Force GC
-            gc.collect()
-            
-            # Use 'spawn' start method to ensure clean process state
-            # This avoids inheriting file descriptors or locks from parent process
-            # which can cause deadlocks or resource leaks
-            ctx = multiprocessing.get_context("spawn")
-            
-            # Now that we removed the inner process, we can use a standard Pool
-            # No need for NoDaemonPool anymore as we don't nest processes.
-            
-            with ctx.Pool(processes=1 if debug else num_process_evaluate) as pool:
-                # Use apply_async to map tasks
-                futures = {}
-                for arg, index in chunk_inputs:
-                    future = pool.apply_async(evaluate_generations_by_problem, (arg,))
-                    futures[future] = index
-                
-                # Close pool and join to ensure resources are cleaned up
-                pool.close()
-                
-                # Collect results
-                for future, index in futures.items():
-                    try:
-                        # Add timeout to get() to prevent hanging indefinitely
-                        results[index], metadata[index] = future.get(timeout=timeout * 100 + 60) 
-                    except Exception as e:
-                         # Log error but don't crash everything
-                         print(f"Error processing task {index}: {e}")
-                         results[index] = [] 
-                         metadata[index] = {"error": str(e)}
-                    pbar.update(1)
-                
-                pool.join()
+        with ProcessPoolExecutor(
+            max_workers=1 if debug else num_process_evaluate
+        ) as executor:
+            futures = {
+                executor.submit(evaluate_generations_by_problem, arg): index
+                for arg, index in inputs
+            }
+
+            results = {}
+            metadata = {}
+            for future in as_completed(futures):
+                index = futures[future]
+                results[index], metadata[index] = future.result()
+                pbar.update(1)
 
     assert len(results) == len(
         inputs
@@ -977,7 +915,6 @@ def build_prompt(question: CodeGenerationProblem):
 
 
 def load_lcb_code_gen_data(config, release_version="release_latest"):
-    from datasets import load_dataset
     dataset = load_dataset(config.lcb_code_gen_dataset_path, split="test", version_tag=release_version, trust_remote_code=True)
     dataset = [CodeGenerationProblem(**p) for p in dataset]  # type: ignore
     data = []
@@ -1004,6 +941,7 @@ def evaluate_lcb_code_gen(df, config):
         tmp_df = df[df["id"]==idx]
         samples_list.append(tmp_df["ground_truth"].values[0])
         generations_list.append([extract_code(x) for x in list(tmp_df["response"])])
+    
     results, metadatas = evaluate_generations(
         samples_list=samples_list,
         generations_list=generations_list,
@@ -1011,6 +949,13 @@ def evaluate_lcb_code_gen(df, config):
         num_process_evaluate=config.lcb_code_gen_workers, 
         timeout=config.lcb_code_gen_timeout,
         )
-    flattened_results = [all(i is True for i in item) for sublist in results.values() for item in sublist]
+    
+    # FIX: Ensure we iterate results in the correct order (matching input order)
+    # results is a dict {index: result_list}, but results.values() might rely on insertion order 
+    # which is randomized by as_completed.
+    # Therefore, strictly iterate using the range of inputs.
+    ordered_results = [results[i] for i in range(len(samples_list))]
+    
+    flattened_results = [all(i is True for i in item) for sublist in ordered_results for item in sublist]
     df["is_correct"] = flattened_results
     return df

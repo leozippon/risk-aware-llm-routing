@@ -4,7 +4,7 @@ from dataclasses import dataclass
 @dataclass
 class CONFIG:
     # Run
-    run_name: str = "predictor_dataset"
+    run_name: str = "predictor_dataset_1.5b"
     seed: int = 42
     device: str = "0"
     out_path: str = "raw_data"
@@ -38,6 +38,6 @@ class CONFIG:
     # LiveCodeBench
     lcb_code_gen_dataset_path: str = "dataset/code_generation_lite"
     lcb_code_gen_workers: int = 4
-    lcb_code_gen_timeout: int = 16
+    lcb_code_gen_timeout: int = 8
     # MATH-500
     math_500_dataset_path: str = "dataset/MATH-500"
