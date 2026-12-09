@@ -20,6 +20,8 @@ The [16-question pilot](../results/stage1-pilot.md) produced 80 paired responses
 
 The complete development export contained 480 responses on 96 questions, including the already scored pilot. The [development freeze](../results/stage1-calibration.md) used 48 calibration questions to set three live rates and six replay rates. High depth delivered 21/48 correct versus 14/48 at none, but the first increase in budget reduced the count to 13/48. The fixed representative selected no reasoning throughout; a direct-specialist memory-price effect appeared only in the lowest score bin at full expert occupancy in the no-wait slice. Both routing controls had an empty referral region in the registered state slices. Frozen evaluator, controller and sampler hashes matched the published source before the held-out workflow was submitted.
 
+Completed the [calibration-only numerical readout](../results/stage1-answer-format.md). It returned a parseable number on all 32 saved math prefix/depth pairs. The correct counts at the four depths changed from 1/1/1/1 to 0/1/4/5 out of eight questions per depth. The extra cold calls did not alter the frozen primary fit or any held-out measurement.
+
 ## Repository
 
 The maintained public repository is [leozippon/risk-aware-llm-routing](https://github.com/leozippon/risk-aware-llm-routing). The [review-version-2026-02-09](https://github.com/leozippon/risk-aware-llm-routing/tree/review-version-2026-02-09) tag preserves the preceding paper-review snapshot. The new implementation is published as a current source snapshot, without importing private development history. Per-question responses, hidden cases, weights and run logs are not distributed here.
