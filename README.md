@@ -12,6 +12,8 @@ In a separate [two-A100 online check](docs/results/a100-live.md), the policies r
 
 The [registered comparison](docs/study-protocol-stage1.md) uses competition math and stdin/stdout programming, four reasoning budgets and up to eight active sequences per tier. Unlike Stage 0, the simulator changes decode rates as the batch changes. Removing the quadratic charge changes the routing decision only; it does not remove physical memory contention.
 
+The [held-out phase diagram](docs/results/stage1-phase.svg) distinguishes queue pressure from memory exhaustion. Under the highest offered rate, the full rule reduced P99 relative to the mean-rate rule but delivered fewer correct answers within 10 seconds. Removing the quadratic memory charge alone did not produce a distinguishable net gain. See the [six-rate results and paired intervals](docs/results/stage1-replay.md).
+
 All Stage 1 jobs use a committed snapshot of `origin/main` on Zenith. First run `bash scripts/zenith-job.sh start -- scripts/stage1-physics.sh --staged-pairs --max-prompt-tokens 4096` to measure KV pages and decode rates. `python scripts/stage1-panel.py sources` prints the pinned source files and selection rule without opening questions. Prepare the private panel and WASI judge before the first `scripts/stage1-phase.sh` job. Run `pilot`, inspect the calibration checks, then run `dev` with the pilot checkpoint. `dev` freezes rates and control parameters. Only then run `test` against that freeze. The separate `scripts/stage1-live.sh` entry requests two A100s and reuses one held-out arrival trace across six policies at the selected load. The [project log](docs/logbook/PROJECT_LOG_2026-12-09.md) distinguishes implemented paths from completed measurements.
 
 ## Reproduce Stage 0

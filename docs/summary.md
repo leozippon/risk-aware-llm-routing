@@ -2,6 +2,8 @@
 
 Stage 1 opens the shared KV pool to concurrent requests and changes the difficulty panel and reasoning budgets. Its [study protocol](study-protocol-stage1.md) separates the compatibility and calibration checks from held-out simulation and live validation. The [allocator probe](results/stage1-physics.md) measured both growth slopes and sustained eight-stream service rates on A100. It observed admission delays without preemptions. Stage 0 evidence below applies to one active stream per tier, not to the new system.
 
+The [development freeze](results/stage1-calibration.md) uses 48 calibration questions to price nine choices: gate only, or one of four budgets under either referral or direct specialist service. Both tiers expose running and waiting counts and a KV occupancy fraction. The ablation retains the same physical queues, pages and batch rates and deletes only the generated-token quadratic charge from those choices. In the [six-rate held-out replay](results/stage1-replay.md) the full rule incurred dual queueing but no near-full KV time; the least-KV rule incurred expert preemption. A separate [numerical readout check](results/stage1-answer-format.md) tested whether answer formatting hid reasoning gains, without changing the primary scores.
+
 ## Stage 0
 
 One arrival can take one of three paths: gate only, gate followed by a cold specialist visit if the answer signal is low, or direct specialist service. Each active visit holds its prompt KV memory and accumulates output KV until it ends. This study compares the benefit of a second visit or a larger specialist budget with its cost in seconds and MiB seconds. See [the model](mvp-design.md) and [the scope of the structural results](structure.md).

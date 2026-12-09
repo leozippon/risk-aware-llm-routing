@@ -22,6 +22,8 @@ The complete development export contained 480 responses on 96 questions, includi
 
 Completed the [calibration-only numerical readout](../results/stage1-answer-format.md). It returned a parseable number on all 32 saved math prefix/depth pairs. The correct counts at the four depths changed from 1/1/1/1 to 0/1/4/5 out of eight questions per depth. The extra cold calls did not alter the frozen primary fit or any held-out measurement.
 
+The [held-out replay](../results/stage1-replay.md) used 320 measured responses and the previously frozen rates. Across six rates, five seeds and six policies the 180 traces represent repeated draws from 64 questions, not 180,000 distinct tasks. Independent recomputation of the stored seed summaries reproduced all 630 paired estimates and intervals to numerical precision. Four rates gave identical full and constant-footprint results. In the highest-rate replay both pools queued under the full rule, but neither spent time above the 90% KV threshold; least-KV-load did reach expert memory pressure. No fitted low-load referral band disappeared. Live comparisons are a separate experiment.
+
 ## Repository
 
 The maintained public repository is [leozippon/risk-aware-llm-routing](https://github.com/leozippon/risk-aware-llm-routing). The [review-version-2026-02-09](https://github.com/leozippon/risk-aware-llm-routing/tree/review-version-2026-02-09) tag preserves the preceding paper-review snapshot. The new implementation is published as a current source snapshot, without importing private development history. Per-question responses, hidden cases, weights and run logs are not distributed here.
