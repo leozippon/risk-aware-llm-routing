@@ -13,14 +13,18 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from triage.stage1.live import (
-    METRICS, Metrics, Question, _capture_policies, _checked_score_marker, _public_questions, _wait_for_arrival,
-    compare, measure, parse_metrics, pressure,
+    METRICS, QUEUE_COUNT, QUEUE_SUM, Metrics, Question, _capture_policies, _checked_score_marker, _engine_command,
+    _public_questions, _queue_time, _run, _wait_for_arrival, compare, main, measure, parse_metrics, pressure,
 )
 
 
 def _prometheus(running=0, waiting=0, kv=0.0, preemptions: float = 0):
     return "\n".join(f'{name}{{engine="0",model_name="test"}} {value}'
                      for name, value in zip(METRICS, (running, waiting, kv, preemptions), strict=True))
+
+
+def _queue_histogram(n, seconds):
+    return f'\n{QUEUE_COUNT}{{engine="0",model_name="test"}} {n}\n{QUEUE_SUM}{{engine="0",model_name="test"}} {seconds}'
 
 
 class HTTPClient:
@@ -44,8 +48,8 @@ class HTTPClient:
 
 
 @contextmanager
-def _engine(tier, respond, *, healthy=True):
-    active = 0
+def _engine(tier, respond, *, healthy=True, queue_seconds=None):
+    active = finished = 0
     lock = Lock()
     peak_scraped = Event()
     calls: list[dict[str, Any]] = []
@@ -68,10 +72,11 @@ def _engine(tier, respond, *, healthy=True):
                 count = active
                 if count >= 2:
                     peak_scraped.set()
-            self.reply(_prometheus(count, int(count >= 2), .95 if count >= 2 else .4 if count else 0).encode())
+                histogram = _queue_histogram(finished, finished * queue_seconds) if queue_seconds is not None else ""
+            self.reply((_prometheus(count, int(count >= 2), .95 if count >= 2 else .4 if count else 0) + histogram).encode())
 
         def do_POST(self):
-            nonlocal active
+            nonlocal active, finished
             raw = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path != "/v1/completions" or raw.keys() != {"question", "domain", "depth"}:
                 self.reply(b"bad request", 400)
@@ -84,6 +89,7 @@ def _engine(tier, respond, *, healthy=True):
             finally:
                 with lock:
                     active -= 1
+                    finished += 1
             if not ok:
                 self.reply(b"test failure", 503)
                 return
@@ -117,7 +123,10 @@ class Stage1LiveTest(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_cold_referral_and_sampled_engine_state(self):
         specialist_entered = Event()
 
-        def gate(_, peak):
+        def gate(request, peak):
+            if request["question"] == "refer me":
+                with scheduler_events[0].open("a") as file:
+                    file.write(json.dumps([monotonic(), "deny"]) + "\n")
             return specialist_entered.wait(2) and peak.wait(2)
 
         def specialist(_, peak):
@@ -126,8 +135,14 @@ class Stage1LiveTest(unittest.IsolatedAsyncioTestCase):
 
         events = [(.00, Question("r", "math", "refer me")), (.01, Question("s", "math", "go direct")),
                   (.02, Question("g", "math", "stay local"))]
-        with _engine("gate", gate) as (gp, gc, gate_calls), _engine("specialist", specialist) as (sp, sc, spec_calls):
-            observed = await measure(events, Policy(), "test-policy", (gc, sc), (gp, sp), timeout=4, interval=.01)
+        with (TemporaryDirectory() as temp,
+              _engine("gate", gate, queue_seconds=.125) as (gp, gc, gate_calls),
+              _engine("specialist", specialist, queue_seconds=.25) as (sp, sc, spec_calls)):
+            scheduler_events = (Path(temp) / "gate.jsonl", Path(temp) / "specialist.jsonl")
+            for path in scheduler_events:
+                path.write_text("{}\n")
+            observed = await measure(events, Policy(), "test-policy", (gc, sc), (gp, sp), timeout=4, interval=.01,
+                                     scheduler_events=scheduler_events)
         rows = observed["requests"]
         self.assertEqual(observed["failures"], 0)
         self.assertEqual([row["arrival"] for row in rows], [at for at, _ in events])
@@ -136,7 +151,13 @@ class Stage1LiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({(call["question"], call["depth"]) for call in spec_calls}, {("go direct", 0), ("refer me", 512)})
         # Each engine observed two actual simultaneous HTTP handlers; the first
         # request could not complete until the second entered and was scraped.
-        self.assertEqual([t["max_running"] for t in observed["pressure"]["tiers"].values()], [2, 2])
+        tiers = observed["pressure"]["tiers"]
+        self.assertEqual([t["max_running"] for t in tiers.values()], [2, 2])
+        self.assertEqual(tiers["gate"]["scheduler_events"]["allocation_denials"], 1)
+        for tier, seconds in (("gate", .125), ("specialist", .25)):
+            self.assertEqual(tiers[tier]["admission_queue"], dict(status="observed", n=2, sum_seconds=2 * seconds,
+                                                                 mean_seconds=seconds))
+            self.assertIsNone(tiers[tier]["scheduler_events"]["preemption_blocked"]["mean_seconds"])
         self.assertGreater(observed["pressure"]["simultaneous"]["both_running"]["seconds"], 0)
         self.assertLess(rows[2]["hops"][0]["started"], rows[0]["hops"][0]["completed"])
         self.assertLess(rows[0]["hops"][1]["started"], rows[1]["hops"][0]["completed"])
@@ -266,6 +287,41 @@ class Stage1LiveTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["simultaneous"]["both_queued"]["seconds"], 0.)
         with self.assertRaisesRegex(ValueError, "counter reset"):
             pressure([baseline, pressured, {**final, "preemptions": (0, 0)}], 2.)
+
+    def test_queue_histogram_is_optional_and_counts_finished_visits(self):
+        def measured(n, seconds):
+            return parse_metrics(_prometheus() + _queue_histogram(n, seconds))
+
+        base, final = measured(8, 3.0), measured(10, 3.5)
+        self.assertEqual(base.state, (0, 0, 0.0))
+        self.assertEqual(_queue_time([base, final], 2, drained=True),
+                         dict(status="observed", n=2, sum_seconds=.5, mean_seconds=.25))
+        self.assertEqual(_queue_time([base, base], 0, drained=True),
+                         dict(status="observed", n=0, sum_seconds=None, mean_seconds=None))
+        for bad in ("", f"\n{QUEUE_SUM} 3", _queue_histogram(8.5, 3), _queue_histogram(8, "bogus"),
+                    _queue_histogram(8, -3), _queue_histogram(8, 3) + f"\n{QUEUE_SUM} 3",
+                    _queue_histogram(8, 3).replace(f'{QUEUE_COUNT}{{engine="0"', f'{QUEUE_COUNT}{{engine="1"')):
+            with self.subTest(bad=bad):
+                invalid = parse_metrics(_prometheus() + bad)
+                self.assertEqual(invalid, Metrics(0, 0, 0, 0))
+                self.assertEqual(_queue_time([base, invalid], 0, drained=True)["status"], "missing")
+        for points, hops, drained in (([final, base], 0, True), ([base, final], 3, True),
+                                      ([base, final], 0, False), ([base, measured(8, 3.5)], 0, True)):
+            self.assertIsNone(_queue_time(points, hops, drained=drained)["n"])
+
+    def test_live_starts_with_prefetch_and_preserves_measured_flags(self):
+        flags = ["--no-async-scheduling", "--max-num-seqs", "8"]
+        command = _engine_command({"engine_args": flags}, "gate", Path("weights"), 8021)
+        self.assertEqual(command[command.index(flags[0]):command.index(flags[0]) + len(flags)], flags)
+        self.assertEqual(command[command.index("--safetensors-load-strategy") + 1], "prefetch")
+        self.assertEqual(command[command.index("--scheduler-cls") + 1], "triage.stage1.live_observer.ObservedScheduler")
+        with patch("triage.stage1.live._run") as run, patch("triage.stage1.live.os.umask"):
+            main(["dual", "input", "--frozen-dir", "freeze"])
+        args = run.call_args.args[0]
+        self.assertEqual(args.startup_timeout, 900)
+        args.startup_timeout = 901
+        with self.assertRaisesRegex(ValueError, "startup timeout"):
+            _run(args)
 
     def test_scoring_marker_preflight_needs_only_public_metadata(self):
         marker = {"schema": 1, "phase": "test", "inputs_sha256": {

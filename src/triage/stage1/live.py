@@ -29,6 +29,7 @@ from typing import Any, Protocol
 from ..control import DELAY_COEFFICIENT
 from ..gateway import HOST, _check_port, _clean_up
 from . import inference, simulation
+from .live_observer import EVENTS_ENV, summarize_events
 from .panel import DOMAINS
 
 
@@ -41,6 +42,10 @@ METRICS = (
     "vllm:num_requests_running", "vllm:num_requests_waiting",
     "vllm:kv_cache_usage_perc", "vllm:num_preemptions_total",
 )
+QUEUE_HISTOGRAM = "vllm:request_queue_time_seconds"
+QUEUE_SUM, QUEUE_COUNT = QUEUE_HISTOGRAM + "_sum", QUEUE_HISTOGRAM + "_count"
+_METRIC_NAMES = frozenset((*METRICS, QUEUE_SUM, QUEUE_COUNT))
+MAX_STARTUP_SECONDS = 900
 State = simulation.State
 
 
@@ -65,6 +70,7 @@ class Metrics:
     waiting: int
     kv: float
     preemptions: int
+    queue: tuple[str | None, int, float] | None = None  # Histogram labels, count, sum seconds.
 
     @property
     def state(self) -> tuple[int, int, float]:
@@ -88,26 +94,59 @@ class Sample:
 
 
 def parse_metrics(text: str) -> Metrics:
-    """Require one series for each scheduler gauge and counter, not a default zero."""
+    """The four routing/pressure metrics are mandatory; queue timings are optional."""
     found = {}
+    histogram: dict[str, tuple[str | None, float] | None] = {}
     for line in text.splitlines():
-        name = re.match(r"^[^\s{]+", line)
-        if name is None or name[0] not in METRICS:
+        match_name = re.match(r"^[^\s{]+", line)
+        if match_name is None or (name := match_name[0]) not in _METRIC_NAMES:
             continue
-        match = re.fullmatch(r'([^\s{]+)(?:\{[^}]*\})?\s+(\S+)(?:\s+\d+)?', line)
-        if match is None or name[0] in found:
-            raise ValueError(f"malformed or multiple scheduler series: {name[0]}")
+        match = re.fullmatch(r'[^\s{]+(\{[^}]*\})?\s+(\S+)(?:\s+\d+)?', line)
+        if name in (QUEUE_SUM, QUEUE_COUNT):
+            try:
+                value = float(match[2]) if match is not None else math.nan
+            except ValueError:
+                value = math.nan
+            histogram[name] = ((match[1], value) if match is not None and name not in histogram
+                               and math.isfinite(value) and value >= 0 else None)
+            continue
+        if match is None or name in found:
+            raise ValueError(f"malformed or multiple scheduler series: {name}")
         value = float(match[2])
         if not math.isfinite(value) or value < 0:
-            raise ValueError(f"invalid scheduler sample: {name[0]}")
-        found[name[0]] = value
+            raise ValueError(f"invalid scheduler sample: {name}")
+        found[name] = value
     try:
         running, waiting, kv, preemptions = (found[name] for name in METRICS)
     except KeyError as exc:
         raise ValueError(f"required vLLM scheduler metric missing: {exc.args[0]}") from exc
     if running > inference.MAX_NUM_SEQS or kv > 1 or not all(v.is_integer() for v in (running, waiting, preemptions)):
         raise ValueError("vLLM scheduler metrics exceed calibrated limits or have noninteger counts")
-    return Metrics(int(running), int(waiting), kv, int(preemptions))
+    total, count = histogram.get(QUEUE_SUM), histogram.get(QUEUE_COUNT)
+    queue = None
+    if total is not None and count is not None and total[0] == count[0] and count[1].is_integer():
+        queue = (total[0], int(count[1]), total[1])
+    return Metrics(int(running), int(waiting), kv, int(preemptions), queue)
+
+
+def _queue_time(points: Sequence[Metrics], completed_hops: int, *, drained: bool) -> dict:
+    """vLLM V1 observes initial QUEUED → first SCHEDULED on finished output."""
+    missing = dict(status="missing", n=None, sum_seconds=None, mean_seconds=None)
+    if not drained:
+        return dict(missing, reason="no verified empty drain")
+    series = [m.queue for m in points if m.queue is not None]
+    if len(points) < 2 or len(series) != len(points):
+        return dict(missing, reason="missing, invalid or ambiguous queue histogram series")
+    if any(a[0] != b[0] or a[1] > b[1] or a[2] > b[2] for a, b in zip(series, series[1:])):
+        return dict(missing, reason="queue histogram changed series or reset")
+    n = series[-1][1] - series[0][1]
+    seconds = series[-1][2] - series[0][2]
+    # The frontend publishes the histogram, not the client. At minimum every
+    # completed HTTP hop must be represented; failed/censored hops may also count.
+    if n < completed_hops or (n == 0 and seconds != 0):
+        return dict(missing, reason="queue histogram did not account for completed hops or its deltas disagree")
+    return dict(status="observed", n=n, sum_seconds=seconds if n else None,
+                mean_seconds=seconds / n if n else None)
 
 
 def _metrics(port: int) -> Metrics:
@@ -204,6 +243,7 @@ async def measure(
     events: Sequence[tuple[float, Question]], model: Control, policy: str,
     clients: tuple[Client, Client], ports: tuple[int, int], *, timeout: float, interval: float = 0.1,
     check_servers: Callable[[], None] | None = None, drain_timeout: float = 10.0,
+    scheduler_events: tuple[Path, Path] | None = None,
 ) -> dict:
     """Only public inputs are accepted here; scoring and empirical replay are separate."""
     if not events or any(not math.isfinite(t) or t <= 0 for t in (timeout, interval, drain_timeout)):
@@ -361,11 +401,27 @@ async def measure(
 
     samples = [sample.record(origin) for sample in history] if origin is not None else []
     summary = None
-    if elapsed is not None and elapsed > 0:
+    if origin is not None and elapsed is not None and elapsed > 0:
         try:
             summary = pressure(samples, elapsed, drained=drained)
         except ValueError as exc:
             drained, termination, error = False, "engine_or_metrics_error", str(exc)
+        else:
+            summary["admission_queue_scope"] = (
+                f"{QUEUE_HISTOGRAM} _sum/_count deltas from idle baseline through verified drain; "
+                "initial engine queue to first scheduling for frontend-observed finished visits only"
+            )
+            summary["scheduler_events_scope"] = (
+                "same-host monotonic clock, policy origin through completion or cutoff; allocation denials count "
+                "attempts; preemption blocking ends at rescheduling (not recomputation or GPU time); "
+                "unresumed includes aborts and resumes beyond the window"
+            )
+            for i, tier in enumerate(TIERS):
+                result = summary["tiers"][tier]
+                completed_hops = sum(hop["tier"] == tier for row in rows for hop in row["hops"])
+                result["admission_queue"] = _queue_time([s.metrics[i] for s in history], completed_hops, drained=drained)
+                result["scheduler_events"] = summarize_events(scheduler_events[i] if scheduler_events else None,
+                                                               origin, origin + elapsed)
     return dict(requests=rows, metrics=samples, pressure=summary, elapsed_seconds=elapsed,
                 failures=sum(row["status"] == "failed" for row in rows),
                 censored=sum(row["status"] in ("not_dispatched", "unresolved") for row in rows),
@@ -536,7 +592,7 @@ def _engine_command(settings: Mapping, tier: str, weights: Path, port: int) -> l
     physical = settings["engine_args"]
     return [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", str(weights),
             "--host", HOST, "--port", str(port), "--served-model-name", inference.served_name(tier), *physical,
-            "--scheduler-cls", "triage.stage1.physics.ObservedScheduler",
+            "--safetensors-load-strategy", "prefetch", "--scheduler-cls", "triage.stage1.live_observer.ObservedScheduler",
             "--enable-prompt-tokens-details", "--logprobs-mode", "raw_logprobs", "--logits-processors", inference.PROCESSOR,
             "--reasoning-parser", "qwen3", "--reasoning-config", json.dumps(inference.REASONING_CONFIG)]
 
@@ -601,13 +657,14 @@ async def _servers(out, report, weights, startup_timeout):
                                          max_model_len=engine["max_model_len"])
                     for engine, tier, path, port in zip(settings, TIERS, weights, PORTS, strict=True))
     children: list[subprocess.Popen] = []
-    with TemporaryDirectory(dir=out, prefix=".scheduler-") as scratch:
-        traces = [Path(scratch) / f"{tier}.jsonl" for tier in TIERS]
+    with TemporaryDirectory(dir="/tmp", prefix="stage1-live-scheduler-") as scratch:
+        events = tuple(Path(scratch) / f"{tier}.jsonl" for tier in TIERS)
         try:
-            for tier, device, args, trace in zip(TIERS, devices, commands, traces, strict=True):
-                # Keep the physics flags and observer, and bind one launch to one allocated device.
+            for tier, device, args, path in zip(TIERS, devices, commands, events, strict=True):
+                # Preserve the calibrated serving flags and bind one launch to each device.
                 env = {**os.environ, "CUDA_VISIBLE_DEVICES": device, "VLLM_USE_V2_MODEL_RUNNER": "0",
-                       "STAGE1_ALLOCATOR_TRACE": str(trace), "VLLM_HOST_IP": HOST,
+                       "VLLM_ENGINE_READY_TIMEOUT_S": str(math.ceil(startup_timeout)),
+                       EVENTS_ENV: str(path), "VLLM_HOST_IP": HOST,
                        "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
                 with (out / f"{tier}.log").open("x") as log:
                     children.append(subprocess.Popen(args, cwd=out, env=env, start_new_session=True,
@@ -619,8 +676,8 @@ async def _servers(out, report, weights, startup_timeout):
                         break
                     await asyncio.sleep(0.4)
                 observed_pools = {}
-                for tier, trace in zip(TIERS, traces, strict=True):
-                    with trace.open("rb") as file:
+                for tier, path in zip(TIERS, events, strict=True):
+                    with path.open("rb") as file:
                         observed = _decode(file.readline())
                     observed_pools[tier] = observed
                     if observed != report["tiers"][tier]["pool"]:
@@ -631,7 +688,7 @@ async def _servers(out, report, weights, startup_timeout):
                    served_versions=dict(zip(TIERS, checks, strict=True)),
                    commands=dict(zip(TIERS, commands, strict=True)), pools=observed_pools,
                    synthetic_probes=dict(zip(TIERS, probes, strict=True))))
-            yield (clients[0], clients[1]), children
+            yield (clients[0], clients[1]), children, (events[0], events[1])
         finally:
             # PIDs stayed unreaped; signal only the two owned sessions, even on launch failure.
             _clean_up(children)
@@ -715,10 +772,12 @@ def _checked_score_marker(path: Path, *, freeze: str, panel: str, questions: str
 
 
 async def _capture_policies(out: Path, trace, model, policies, clients, ports, *, timeout: float,
-                            check_servers: Callable[[], None] | None = None) -> dict:
+                            check_servers: Callable[[], None] | None = None,
+                            scheduler_events: tuple[Path, Path] | None = None) -> dict:
     capture = {policy: {"status": "not_run"} for policy in policies}
     for policy in policies:
-        result = await measure(trace, model, policy, clients, ports, timeout=timeout, check_servers=check_servers)
+        result = await measure(trace, model, policy, clients, ports, timeout=timeout, check_servers=check_servers,
+                               scheduler_events=scheduler_events)
         _write(out / f"{policy}.private-measurement.json", result)
         capture[policy] = {"status": "measured", **{key: result[key] for key in (
             "termination", "error", "drain_error", "safe_to_continue", "failures", "censored",
@@ -739,7 +798,7 @@ async def _capture(out: Path, physics_report, weights, public, trace, model, pol
     for sig in signals:
         loop.add_signal_handler(sig, task.cancel)
     try:
-        async with _servers(out, physics_report, weights, startup) as (clients, children):
+        async with _servers(out, physics_report, weights, startup) as (clients, children, scheduler_events):
             # Check the measured context with the exact protocol builder before any timed requests.
             for row in public:
                 for tier, client in zip(TIERS, clients, strict=True):
@@ -751,7 +810,8 @@ async def _capture(out: Path, physics_report, weights, public, trace, model, pol
                             raise ValueError(f"{tier} cold prompt exceeds the calibrated prompt bound")
 
             return await _capture_policies(out, trace, model, policies, clients, PORTS, timeout=timeout,
-                                           check_servers=lambda: _check_servers(children))
+                                           check_servers=lambda: _check_servers(children),
+                                           scheduler_events=scheduler_events)
     finally:
         for sig in signals:
             loop.remove_signal_handler(sig)
@@ -769,7 +829,8 @@ def main(argv=None) -> None:
     parser.add_argument("--heldout", type=Path, help="override INPUT_DIR/test.scored.jsonl (only opened after live drain)")
     for tier in TIERS:
         parser.add_argument(f"--{tier}-weights", type=Path, help="explicit path to the matching calibrated snapshot")
-    parser.add_argument("--startup-timeout", type=float, default=480, help="seconds for both engines and synthetic probes")
+    parser.add_argument("--startup-timeout", type=float, default=MAX_STARTUP_SECONDS,
+                        help=f"seconds for both engines and synthetic probes (max/default: {MAX_STARTUP_SECONDS})")
     parser.add_argument("--policy-timeout", type=float, default=1800, help="seconds per policy including all arrivals and drain")
     args = parser.parse_args(argv)
     os.umask(0o077)
@@ -783,6 +844,10 @@ def _run(args) -> None:
     from ..simulation import poisson_events
     from .control import POLICIES
 
+    if not (0 < args.startup_timeout <= MAX_STARTUP_SECONDS):
+        raise ValueError(f"startup timeout must be positive and at most {MAX_STARTUP_SECONDS} seconds")
+    if not math.isfinite(args.policy_timeout) or args.policy_timeout <= 0:
+        raise ValueError("policy timeout must be positive and finite")
     root = Path(os.environ["ROUTING_STAGE1_ROOT"]).resolve(strict=True)
     dest = _private_dir(Path(os.environ["ROUTING_RUN_DIR"]))
     if dest.name != "artifacts" or dest.parent.parent != root / "runs" or dest.parent / "checkout" != Path(__file__).resolve().parents[3]:
@@ -790,8 +855,6 @@ def _run(args) -> None:
     input_dir, freeze = _private_dir(args.input_dir), _private_dir(args.frozen_dir)
     panel = _private_dir(args.panel_dir or root / "panel")
     runtime = _private_dir(args.judge_runtime or root / "judge")
-    if any(not math.isfinite(v) or v <= 0 for v in (args.startup_timeout, args.policy_timeout)):
-        raise ValueError("timeouts must be positive and finite")
     if any((dest / name).exists() or (dest / name).is_symlink() for name in ("serving.json", "aggregate.json", "live-plan.json")):
         raise ValueError("refusing to replace earlier Stage 1 live artifacts")
     model, report, manifest, digest, splits = _frozen_plan(args.dev or input_dir / "dev.scored.jsonl",
