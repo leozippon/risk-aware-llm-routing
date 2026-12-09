@@ -1,7 +1,0 @@
-host: "127.0.0.1"
-port: 8160
-# api_key: 123456
-gpu-memory-utilization: 0.95
-generation-config: "auto"
-uvicorn-log-level: "info"
-kv-transfer-config: '{"kv_connector":"PyNcclConnector", "kv_role":"kv_consumer", "kv_rank":1, "kv_parallel_size":2}'

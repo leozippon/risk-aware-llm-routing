@@ -1,0 +1,301 @@
+{
+  "schema_version": 1,
+  "study": "Zenith Stage 0",
+  "provenance": {
+    "input_sha256": "9d7821a63df3a56fcb857c1659c23aa14e702d0d79e2290a57f2565a862f5698",
+    "private_aggregate_sha256": "3037260c8e2275fadecd8e77439e38d78bd2043ffd4efbfdea9568efdc850c62"
+  },
+  "design": {
+    "benchmark": "GSM8K main",
+    "split_sizes": {
+      "train": 96,
+      "calibration": 96,
+      "test": 96
+    },
+    "collection_protocol_version": 1,
+    "vllm_versions_supported_by_protocol": ["0.22.0", "0.32.0"],
+    "models": {
+      "gate": {
+        "id": "Qwen/Qwen3-1.7B",
+        "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+      },
+      "specialist": {
+        "id": "Qwen/Qwen3-8B",
+        "revision": "b968826d9c46dd6066d109eabc6255188de91218"
+      }
+    },
+    "tier_order": ["gate", "specialist"],
+    "seeds": [1, 2, 3, 4, 5],
+    "requests_per_seed": 1000,
+    "calibration_full_depth_capacity_per_second": 0.1466015899042427,
+    "gate_output_cap": 128,
+    "gate_min_digit_logprob": -0.6931471805599453,
+    "specialist_depth_caps": [64, 256, 768],
+    "specialist_reasoning_end_overhead": 1,
+    "specialist_final_tokens_including_eos": 32,
+    "fixed_policy_caps": {
+      "specialist": 768,
+      "static-cascade": 768
+    },
+    "kv_capacity_mib": [8192.0, 8192.0],
+    "sla_seconds": 10.0,
+    "quadratic_delay_cost_coefficient": 0.01
+  },
+  "calibration": {
+    "outcome_columns": ["accuracy_points", "output_tokens_mean", "output_tokens_p95_nearest_rank"],
+    "outcome_keys": "gate or specialist reasoning cap in tokens; gate_unresolved_fraction is the gate signal that would trigger referral in mode R",
+    "score_bin_cuts": [0.705739260117411, 0.7711399894625922, 0.8442700422954282],
+    "pooled": {
+      "n": 96,
+      "gate_unresolved_fraction": 0.78125,
+      "outcomes": {
+        "gate": [21.875, 111.33333333333333, 128],
+        "64": [0.0, 97.0, 97],
+        "256": [31.25, 280.65625, 289],
+        "768": [32.29166666666667, 574.1979166666666, 801]
+      },
+      "protocol_diagnostics": {
+        "gate": {"parseable_terminal_numeric_final": 22, "correct": 21, "gate_unresolved": 75},
+        "64": {"parseable_terminal_numeric_final": 0, "correct": 0, "reasoning_cap_hits": 96},
+        "256": {"parseable_terminal_numeric_final": 31, "correct": 30, "reasoning_cap_hits": 92},
+        "768": {"parseable_terminal_numeric_final": 32, "correct": 31, "reasoning_cap_hits": 22}
+      },
+      "protocol_diagnostics_note": "Counts use only the 96 calibration rows and the original protocol's recorded terminal numerical final extraction, correctness and gate unresolved flag. A specialist cap hit means recorded reasoning tokens equal the cap. These are protocol outcomes and budget usage, not evidence of reasoning ability saturation; held-out outcomes were not used and scoring rules were not changed."
+    },
+    "bins_ascending": [
+      {
+        "n": 23,
+        "gate_unresolved_fraction": 0.6956521739130435,
+        "outcomes": {
+          "gate": [30.434782608695656, 107.52173913043478, 128],
+          "64": [0.0, 97.0, 97],
+          "256": [47.82608695652174, 277.0, 289],
+          "768": [21.73913043478261, 521.1304347826087, 782]
+        }
+      },
+      {
+        "n": 23,
+        "gate_unresolved_fraction": 0.6956521739130435,
+        "outcomes": {
+          "gate": [30.434782608695656, 100.43478260869566, 128],
+          "64": [0.0, 97.0, 97],
+          "256": [34.78260869565217, 276.0869565217391, 289],
+          "768": [26.08695652173913, 526.695652173913, 777]
+        }
+      },
+      {
+        "n": 25,
+        "gate_unresolved_fraction": 0.8,
+        "outcomes": {
+          "gate": [20.0, 115.92, 128],
+          "64": [0.0, 97.0, 97],
+          "256": [28.000000000000004, 283.8, 289],
+          "768": [28.000000000000004, 587.44, 801]
+        }
+      },
+      {
+        "n": 25,
+        "gate_unresolved_fraction": 0.92,
+        "outcomes": {
+          "gate": [8.0, 120.28, 128],
+          "64": [0.0, 97.0, 97],
+          "256": [16.0, 285.08, 289],
+          "768": [52.0, 653.48, 801]
+        }
+      }
+    ],
+    "fit": {
+      "setup_seconds": [0.01791804143383513, 0.011828128852482874],
+      "output_tokens_per_second": [204.7393156774652, 84.54422609625928],
+      "timing_method": ["isolated affine fit", "one-token cold setup assumption"],
+      "gamma_mib_per_token": [0.109375, 0.140625]
+    }
+  },
+  "simulation": {
+    "policy_mean_columns": ["mean_net_value", "mean_quality", "mean_cost", "p95_delay_seconds", "p99_delay_seconds", "goodput", "mode_R_fraction", "referred_fraction"],
+    "metric_notes": "Quality, cost and net are in points; net is quality minus realized quadratic delay cost. Goodput is correct on-time completions per elapsed second, including drain. Mode R is the gate-first cascade decision; referred_fraction counts actual specialist referrals. Both fractions use all arrivals.",
+    "sampling": "Poisson arrivals; sample whole test rows with replacement and reuse them across policies within seed",
+    "start_and_drain": "empty at time zero, no warm-up exclusions, stop on last completion",
+    "tail_quantiles": "linear interpolation within each seed, with requests_per_seed samples",
+    "intervals": "95% Student-t across seed-level metrics or within-seed differences; spreads do not cover benchmark sampling error",
+    "runs": [
+      {
+        "load_multiplier": 0.25,
+        "rate_per_second": 0.03665039747606068,
+        "policy_means": {
+          "space-time": [54.194244128256976, 54.660000000000004, 0.4657558717430274, 11.386322810081307, 16.922248859366974, 0.01900750570372829, 0.7632, 0.534],
+          "gate": [26.616882381305313, 26.62, 0.0031176186946900862, 0.6421144176274538, 0.8075676076443479, 0.00971785811154939, 0.0, 0.0],
+          "specialist": [34.731105544366386, 35.5, 0.7688944556336162, 14.889428938134108, 20.443534491071457, 0.010958728302648787, 0.0, 0.0],
+          "jsq": [26.86900189012435, 26.880000000000003, 0.010998109875653566, 0.6421700157225132, 4.612378255076697, 0.009813585725797162, 0.0, 0.0],
+          "least-kv": [26.86900189012435, 26.880000000000003, 0.010998109875653566, 0.6421700157225132, 4.612378255076697, 0.009813585725797162, 0.0, 0.0],
+          "static-triage": [40.11264980542341, 40.44, 0.3273501945765945, 9.57161916984276, 14.294913588721396, 0.014076844333909728, 0.0, 0.0],
+          "static-cascade": [56.40173393632494, 57.059999999999995, 0.6582660636750578, 13.80858671850883, 19.104436838482197, 0.018966067342861465, 1.0, 0.735],
+          "mean-cmu": [26.616882381305313, 26.62, 0.0031176186946900862, 0.6421144176274538, 0.8075676076443479, 0.00971785811154939, 0.0, 0.0]
+        },
+        "paired_space_time_minus_comparator": {
+          "mean-cmu": {
+            "mean_net_value": {"mean": 27.577361746951663, "ci95": [26.130635491389487, 29.02408800251384]},
+            "mean_quality": {"mean": 28.04, "ci95": [26.59307200789535, 29.486927992104647]},
+            "mean_cost": {"mean": 0.46263825304833733, "ci95": [0.4510817280933107, 0.47419477800336396]},
+            "p95_delay_seconds": {"mean": 10.744208392453853, "ci95": [10.257505499450993, 11.230911285456713]},
+            "p99_delay_seconds": {"mean": 16.114681251722626, "ci95": [15.169102678342256, 17.060259825102996]},
+            "goodput": {"mean": 0.009289647592178896, "ci95": [0.008718609586885112, 0.00986068559747268]}
+          },
+          "static-cascade": {
+            "mean_net_value": {"mean": -2.207489808067966, "ci95": [-5.080765999330416, 0.6657863831944839]},
+            "mean_quality": {"mean": -2.399999999999994, "ci95": [-5.271930491359409, 0.4719304913594211]},
+            "mean_cost": {"mean": -0.19251019193203045, "ci95": [-0.20510263084916142, -0.17991775301489948]},
+            "p95_delay_seconds": {"mean": -2.422263908427523, "ci95": [-2.9278905036360507, -1.9166373132189953]},
+            "p99_delay_seconds": {"mean": -2.182187979115226, "ci95": [-2.5934409531969638, -1.7709350050334884]},
+            "goodput": {"mean": 4.1438360866821734e-05, "ci95": [-0.0009323956899013136, 0.001015272411634957]}
+          }
+        }
+      },
+      {
+        "load_multiplier": 0.75,
+        "rate_per_second": 0.10995119242818203,
+        "policy_means": {
+          "space-time": [54.235912396325865, 55.18, 0.9440876036741369, 19.64213070419213, 27.398072327900373, 0.04822510087993602, 0.7954, 0.561],
+          "gate": [26.61669500672208, 26.62, 0.003304993277923278, 0.6527526805893307, 1.0722164173231366, 0.029152409245097308, 0.0, 0.0],
+          "specialist": [30.0250231173995, 35.5, 5.4749768826005, 49.942596634567494, 68.49371164628165, 0.013672074291369407, 0.0, 0.0],
+          "jsq": [27.17084776835902, 27.2, 0.029152231640980217, 1.9911670799310257, 9.390497841849923, 0.02978156432783621, 0.0, 0.0],
+          "least-kv": [27.190890983905987, 27.220000000000002, 0.02910901609401405, 2.001083684188706, 9.390497841849923, 0.029803218298143506, 0.0, 0.0],
+          "static-triage": [39.64288031661328, 40.44, 0.7971196833867226, 17.396427970039742, 26.659978846670043, 0.0342649202348132, 0.0, 0.0],
+          "static-cascade": [55.329728084247094, 57.059999999999995, 1.7302719157529034, 26.344402879398473, 35.99592352435197, 0.044316739839456554, 1.0, 0.735],
+          "mean-cmu": [26.61669500672208, 26.62, 0.003304993277923278, 0.6527526805893307, 1.0722164173231366, 0.029152409245097308, 0.0, 0.0]
+        },
+        "paired_space_time_minus_comparator": {
+          "mean-cmu": {
+            "mean_net_value": {"mean": 27.61921738960379, "ci95": [26.101760309738335, 29.136674469469245]},
+            "mean_quality": {"mean": 28.560000000000002, "ci95": [27.03272762085606, 30.087272379143943]},
+            "mean_cost": {"mean": 0.9407826103962136, "ci95": [0.8739985388204615, 1.0075666819719655]},
+            "p95_delay_seconds": {"mean": 18.989378023602796, "ci95": [17.528948260594326, 20.449807786611267]},
+            "p99_delay_seconds": {"mean": 26.325855910577236, "ci95": [23.494697350174008, 29.157014470980464]},
+            "goodput": {"mean": 0.01907269163483871, "ci95": [0.01826323367527736, 0.01988214959440006]}
+          },
+          "static-cascade": {
+            "mean_net_value": {"mean": -1.0938156879212257, "ci95": [-4.122031289752185, 1.9343999139097334]},
+            "mean_quality": {"mean": -1.8799999999999941, "ci95": [-4.934544758287871, 1.1745447582878832]},
+            "mean_cost": {"mean": -0.7861843120787665, "ci95": [-0.883583582875523, -0.68878504128201]},
+            "p95_delay_seconds": {"mean": -6.702272175206345, "ci95": [-8.097349960678956, -5.307194389733734]},
+            "p99_delay_seconds": {"mean": -8.5978511964516, "ci95": [-11.018917847807955, -6.176784545095245]},
+            "goodput": {"mean": 0.003908361040479464, "ci95": [0.0014980626886992323, 0.006318659392259696]}
+          }
+        }
+      },
+      {
+        "load_multiplier": 1.25,
+        "rate_per_second": 0.1832519873803034,
+        "policy_means": {
+          "space-time": [52.53899512370872, 56.32, 3.781004876291282, 42.34907912500549, 53.34453288691572, 0.06363789500504109, 0.8716, 0.6244],
+          "gate": [26.61649572617325, 26.62, 0.0035042738267510014, 0.8154732953874252, 1.169398218138517, 0.04858540708784246, 0.0, 0.0],
+          "specialist": [-6198.477542005713, 35.5, 6233.977542005713, 1266.3793592580023, 1309.9408202109553, 0.0002641882506036638, 0.0, 0.0],
+          "jsq": [27.198570302076522, 27.240000000000002, 0.0414296979234793, 5.136260957680641, 9.425399153470993, 0.04970453345121126, 0.0, 0.0],
+          "least-kv": [27.20011694647137, 27.24, 0.03988305352863078, 5.067560209631917, 9.404056551471353, 0.04970575924201474, 0.0, 0.0],
+          "static-triage": [33.93750127176391, 40.44, 6.502498728236095, 53.86067349721045, 76.16913844490688, 0.02912745433649166, 0.0, 0.0],
+          "static-cascade": [-79.01818469790236, 57.059999999999995, 136.07818469790234, 214.91764100810238, 239.7979777864557, 0.04797506491446919, 1.0, 0.735],
+          "mean-cmu": [26.61649572617325, 26.62, 0.0035042738267510014, 0.8154732953874252, 1.169398218138517, 0.04858540708784246, 0.0, 0.0]
+        },
+        "paired_space_time_minus_comparator": {
+          "mean-cmu": {
+            "mean_net_value": {"mean": 25.922499397535468, "ci95": [24.203095950414344, 27.64190284465659]},
+            "mean_quality": {"mean": 29.7, "ci95": [28.26269335725462, 31.13730664274538]},
+            "mean_cost": {"mean": 3.777500602464531, "ci95": [2.8631489698328547, 4.691852235096207]},
+            "p95_delay_seconds": {"mean": 41.53360582961806, "ci95": [33.1621587701176, 49.90505288911852]},
+            "p99_delay_seconds": {"mean": 52.175134668777204, "ci95": [42.050917384189454, 62.299351953364955]},
+            "goodput": {"mean": 0.015052487917198633, "ci95": [0.013169103401779243, 0.016935872432618022]}
+          },
+          "static-cascade": {
+            "mean_net_value": {"mean": 131.55717982161107, "ci95": [39.792896627754374, 223.32146301546777]},
+            "mean_quality": {"mean": -0.7399999999999949, "ci95": [-3.5749205756944784, 2.0949205756944886]},
+            "mean_cost": {"mean": -132.29717982161108, "ci95": [-224.74794850814862, -39.84641113507354]},
+            "p95_delay_seconds": {"mean": -172.5685618830969, "ci95": [-205.7946923599349, -139.34243140625887]},
+            "p99_delay_seconds": {"mean": -186.45344489954, "ci95": [-221.8125281065523, -151.09436169252768]},
+            "goodput": {"mean": 0.0156628300905719, "ci95": [0.01393314567012696, 0.01739251451101684]}
+          }
+        }
+      },
+      {
+        "load_multiplier": 2.0,
+        "rate_per_second": 0.2932031798084854,
+        "policy_means": {
+          "space-time": [36.67867546497984, 51.06, 14.381324535020163, 64.97303936313637, 72.69867424105047, 0.07494423891741843, 0.7918000000000001, 0.5818],
+          "gate": [26.616158719224277, 26.62, 0.0038412807757253918, 0.9673877914933013, 1.267368549422059, 0.07773133483312883, 0.0, 0.0],
+          "specialist": [-37927.22275347712, 35.5, 37962.72275347712, 3200.2895812857255, 3325.470338863814, 5.91319829750993e-05, 0.0, 0.0],
+          "jsq": [27.38229573754434, 27.439999999999998, 0.057704262455658996, 6.690364045525154, 9.524947024260033, 0.08004486797731779, 0.0, 0.0],
+          "least-kv": [27.385832419069487, 27.44, 0.05416758093051327, 6.527384893447158, 9.484623659953474, 0.08009901071385053, 0.0, 0.0],
+          "static-triage": [-4040.8646561578976, 40.44, 4081.3046561578976, 1017.4727146254367, 1050.3807086748636, 0.0008930174344834277, 0.0, 0.0],
+          "static-cascade": [-9764.243185171339, 57.059999999999995, 9821.30318517134, 1851.222131898075, 1951.5323332771322, 0.04750291522853326, 1.0, 0.735],
+          "mean-cmu": [26.616158719224277, 26.62, 0.0038412807757253918, 0.9673877914933013, 1.267368549422059, 0.07773133483312883, 0.0, 0.0]
+        },
+        "paired_space_time_minus_comparator": {
+          "mean-cmu": {
+            "mean_net_value": {"mean": 10.062516745755563, "ci95": [6.858190591324156, 13.266842900186969]},
+            "mean_quality": {"mean": 24.439999999999998, "ci95": [22.499298385980982, 26.380701614019014]},
+            "mean_cost": {"mean": 14.377483254244437, "ci95": [12.965787484748466, 15.789179023740408]},
+            "p95_delay_seconds": {"mean": 64.00565157164307, "ci95": [61.5914157710352, 66.41988737225094]},
+            "p99_delay_seconds": {"mean": 71.43130569162841, "ci95": [69.36831212380898, 73.49429925944784]},
+            "goodput": {"mean": -0.002787095915710394, "ci95": [-0.00408054520342524, -0.0014936466279955479]}
+          },
+          "static-cascade": {
+            "mean_net_value": {"mean": 9800.92186063632, "ci95": [6964.24248528404, 12637.601235988597]},
+            "mean_quality": {"mean": -5.999999999999996, "ci95": [-10.007067614563042, -1.9929323854369496]},
+            "mean_cost": {"mean": -9806.92186063632, "ci95": [-12647.124065778846, -6966.719655493793]},
+            "p95_delay_seconds": {"mean": -1786.2490925349387, "ci95": [-2007.3115807799702, -1565.186604289907]},
+            "p99_delay_seconds": {"mean": -1878.8336590360818, "ci95": [-2101.32722427441, -1656.3400937977535]},
+            "goodput": {"mean": 0.02744132368888517, "ci95": [0.02458908302882042, 0.030293564348949923]}
+          }
+        }
+      }
+    ]
+  },
+  "mechanism": {
+    "levels": [0.0, 0.25, 0.75, 1.25, 2.0, 4.0],
+    "matched_state_note": "Arrays follow levels. The joint path uses both tiers; a one-tier path keeps that tier at the matched joint state and sets the other tier to zero wait, count and KV load.",
+    "joint_states": {
+      "gate_wait_seconds": [0.0, 0.14042474022911242, 0.4212742206873372, 0.7021237011455621, 1.1233979218328993, 2.2467958436657987],
+      "specialist_wait_seconds": [0.0, 1.7053021059546154, 5.115906317863846, 8.526510529773077, 13.642416847636923, 27.284833695273846],
+      "count_per_tier": [0, 1, 1, 2, 2, 4],
+      "kv_load_fraction_per_tier": [0.0, 0.2, 0.42857142857142855, 0.5555555555555556, 0.6666666666666666, 0.8]
+    },
+    "metric_note": "R_score_width is the total length of the fitted referral intervals on [0, 1], not a referral probability. S depth is the best direct specialist reasoning cap for the same fixed calibration example, even if the best overall mode is not S. Zero gamma removes only generated KV growth; prompt KV, time and state prices are unchanged.",
+    "paths": {
+      "joint": {
+        "R_score_width": {
+          "fitted_gamma": [0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282],
+          "zero_gamma": [0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282]
+        },
+        "fixed_sample_S_depth_tokens": {
+          "fitted_gamma": [256, 256, 256, 256, 256, 256],
+          "zero_gamma": [256, 256, 256, 256, 256, 256]
+        }
+      },
+      "gate_only": {
+        "R_score_width": {
+          "fitted_gamma": [0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282],
+          "zero_gamma": [0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 0.8442700422954282]
+        },
+        "fixed_sample_S_depth_tokens": {
+          "fitted_gamma": [256, 256, 256, 256, 256, 256],
+          "zero_gamma": [256, 256, 256, 256, 256, 256]
+        }
+      },
+      "specialist_only": {
+        "R_score_width": {
+          "fitted_gamma": [0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 1.0, 1.0, 1.0],
+          "zero_gamma": [0.8442700422954282, 0.8442700422954282, 0.8442700422954282, 1.0, 1.0, 1.0]
+        },
+        "fixed_sample_S_depth_tokens": {
+          "fitted_gamma": [256, 256, 256, 256, 256, 256],
+          "zero_gamma": [256, 256, 256, 256, 256, 256]
+        }
+      }
+    }
+  },
+  "limitations": [
+    "This is one finite GSM8K panel with 96 distinct items per split and one greedy response per cap. Split isolation does not rule out pretraining exposure. Seed intervals are conditional on the panel and fitted controller; they omit benchmark sampling and fitting uncertainty.",
+    "The gate score is fit on train; score bins and service moments use calibration only.",
+    "Cold HTTP elapsed time includes queue and serialization. The specialist timing split uses a one-token setup assumption, not a measured time to first token; the fitted KV footprint is token-linear, not allocator telemetry.",
+    "Replay uses one active visit per tier, no batching or prefix reuse, and recorded cold visit times. Its tail delays do not validate a live serving stack. The mechanism sweep checks only the specified matched states of a fitted binned policy, not a population claim or a dynamic optimum."
+  ]
+}
