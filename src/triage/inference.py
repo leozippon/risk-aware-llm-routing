@@ -201,6 +201,8 @@ def supported_vllm(version: str) -> bool:
 class Generator:
     """Synchronous question-only vLLM client. base_url can end in /v1 or omit it."""
 
+    timeout = 300.0  # Seconds without a response byte. A completion is silent while it queues.
+
     def __init__(self, base_url: str, model: str, tier: str):
         if tier not in MODEL_REVISIONS or not model:
             raise ValueError("a model name and tier gate or specialist are required")
@@ -218,7 +220,7 @@ class Generator:
         encoded = json.dumps(body, allow_nan=False).encode() if body is not None else None
         request = Request(self.base_url + endpoint, data=encoded, headers=self._headers)
         try:
-            with self._opener.open(request, timeout=300) as response:
+            with self._opener.open(request, timeout=self.timeout) as response:
                 data = json.load(response)
                 if not isinstance(data, dict):
                     raise ValueError

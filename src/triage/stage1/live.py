@@ -597,29 +597,31 @@ def _engine_command(settings: Mapping, tier: str, weights: Path, port: int) -> l
             "--reasoning-parser", "qwen3", "--reasoning-config", json.dumps(inference.REASONING_CONFIG)]
 
 
-def _devices() -> tuple[list[str], object]:
-    devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
-    if len(devices) != 2 or len(set(devices)) != 2 or any(
+def _devices(count: int) -> tuple[list[str], object]:
+    devices = os.environ.get("CUDA_VISIBLE_DEVICES", ",".join(map(str, range(count)))).split(",")
+    if len(devices) != count or len(set(devices)) != count or any(
         not re.fullmatch(r"(?:0|[1-9][0-9]*|GPU-[0-9a-fA-F-]{36})", device) for device in devices
     ):
-        raise ValueError("expected exactly two distinct allocated device selectors, not MIG")
-    # Exit the check process before starting either engine (no resident CUDA context).
+        raise ValueError(f"expected exactly {count} distinct allocated device selectors, not MIG")
+    # Exit the check process before starting any engine (no resident CUDA context).
     raw = subprocess.check_output([sys.executable, "-c", '''
 import json
+import sys
 import torch
-if torch.cuda.device_count() != 2:
-    raise SystemExit('expected two visible allocated NVIDIA devices')
+count = int(sys.argv[1])
+if torch.cuda.device_count() != count:
+    raise SystemExit(f'expected {count} visible allocated NVIDIA devices')
 found = []
-for i in range(2):
+for i in range(count):
     with torch.cuda.device(i):
         p = torch.cuda.get_device_properties(i)
         if 'A100' not in p.name or p.total_memory < 75*2**30 or not torch.cuda.is_bf16_supported():
-            raise SystemExit('expected two BF16-capable A100-80GB devices')
+            raise SystemExit(f'expected {count} BF16-capable A100-80GB devices')
         found.append(dict(ordinal=i, name=p.name, memory_bytes=p.total_memory, uuid=str(p.uuid)))
-if found[0]['uuid'] == found[1]['uuid']:
-    raise SystemExit('expected two physical NVIDIA device UUIDs')
+if len({device['uuid'] for device in found}) != count:
+    raise SystemExit(f'expected {count} physical NVIDIA device UUIDs')
 print(json.dumps(found))
-'''], timeout=30)
+''', str(count)], timeout=30)
     return devices, _decode(raw)
 
 
@@ -652,7 +654,7 @@ async def _servers(out, report, weights, startup_timeout):
                      for tier, path in zip(TIERS, weights, strict=True))
     commands = [_engine_command(engine, tier, path, port)
                 for engine, tier, path, port in zip(settings, TIERS, weights, PORTS, strict=True)]
-    devices, gpu_properties = _devices()
+    devices, gpu_properties = _devices(len(TIERS))
     clients = tuple(inference.Generator(f"http://{HOST}:{port}", path, tier, inference.QwenPrompt.load(path),
                                          max_model_len=engine["max_model_len"])
                     for engine, tier, path, port in zip(settings, TIERS, weights, PORTS, strict=True))
