@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from math import floor, isfinite
 from statistics import fmean
 
-from ..control import DELAY_COEFFICIENT as _COST
+from ..control import DELAY_COEFFICIENT
 from ..data import question_id
 
 CAPS = (0, 512, 2048, 4096)
@@ -178,20 +178,20 @@ def _cell(rows, tiers):
                  _visit([r['gate'] for r in ref], n, tiers[0]), tuple(depths))
 
 
-def _values(cell, tiers, rates, waits, prices, constant):
+def _values(cell, tiers, rates, waits, prices, constant, cost):
     g, gu = cell.gate, cell.gate_u
     rg, rs = rates
     # Forecast both visits at dispatch, including a new cold start on referral.
     a, b = (w + t.setup for w, t in zip(waits, tiers))
-    gate_cost = _COST * g.delay2(a, rg) + prices[0] * g.volume(tiers[0], rg, constant)
+    gate_cost = cost * g.delay2(a, rg) + prices[0] * g.volume(tiers[0], rg, constant)
     values = {('G', 0): g.quality - gate_cost}
     for cap, depth in zip(CAPS, cell.depths):
         s, u = depth.all, depth.unresolved
-        values['S', cap] = (s.quality - _COST * s.delay2(b, rs)
+        values['S', cap] = (s.quality - cost * s.delay2(b, rs)
                             - prices[1] * s.volume(tiers[1], rs, constant))
         cross = gu.prob * a * b + a * u.z / rs + b * gu.z / rg + depth.zz / (rg * rs)
         values['R', cap] = (g.quality - gu.quality + u.quality - gate_cost
-                            - _COST * (u.delay2(b, rs) + 2 * cross)
+                            - cost * (u.delay2(b, rs) + 2 * cross)
                             - prices[1] * u.volume(tiers[1], rs, constant))
     return values
 
@@ -217,6 +217,7 @@ class Model:
     cascade_cap: int
     reference_seconds: tuple[float, float]  # singleton, unconditional gate and full expert
     reference_mu: tuple[float, float]  # matched best measured throughput in visits/s
+    delay_coefficient: float  # points/s^2
 
     def score(self, domain, question):
         return self.line.score(domain, question)
@@ -243,7 +244,7 @@ class Model:
                 free = min(free, floor((1 - u) * tier.capacity / m0))
             wait = max(0, waiting + 1 - free) / mu
             waits.append(wait)
-            prices.append(2 * _COST * (wait + u * ref) / tier.capacity)
+            prices.append(2 * self.delay_coefficient * (wait + u * ref) / tier.capacity)
         return tuple(rates), tuple(waits), tuple(prices)
 
     def values_at(self, x, state, constant_footprint=False):
@@ -251,7 +252,7 @@ class Model:
         if not isfinite(x) or not 0 <= x <= 1:
             raise ValueError('score must be finite and in [0,1]')
         cell = self.cells[bisect_right(self.cuts, x)]
-        return _values(cell, self.tiers, *self.snapshot(state), constant_footprint)
+        return _values(cell, self.tiers, *self.snapshot(state), constant_footprint, self.delay_coefficient)
 
     def choose(self, policy, domain, question, state):
         if policy not in POLICIES:
@@ -336,7 +337,7 @@ def _check_observations(train, calibration):
                 _count(obs[field], field)
 
 
-def fit(train, calibration, physics: dict) -> Model:
+def fit(train, calibration, physics: dict, *, delay_coefficient=DELAY_COEFFICIENT) -> Model:
     """Fit the train-only gate score, then up to four nonempty calibration quartiles.
 
     Labels, total generated tokens (including finals), and prompt tokens must be
@@ -347,6 +348,12 @@ def fit(train, calibration, physics: dict) -> Model:
     """
     train, calibration = list(train), list(calibration)
     _check_splits(train, calibration)
+    return estimate(train, calibration, physics, delay_coefficient)
+
+
+def estimate(train, calibration, physics, delay_coefficient):
+    """Fit without the split checks, for exploration that reuses rows in both roles."""
+    _number(delay_coefficient, 'delay coefficient', positive=True)
     _check_observations(train, calibration)
     if physics.get('compatible') is not True:
         raise ValueError('a compatible measured physics probe is required')
@@ -365,9 +372,9 @@ def fit(train, calibration, physics: dict) -> Model:
             raise ValueError('zero mean cold service time in a calibration cell')
     pooled = _cell(calibration, tiers)
     singleton = (tiers[0].rate(1), tiers[1].rate(1))
-    idle = _values(pooled, tiers, singleton, (0., 0.), (0., 0.), False)
+    idle = _values(pooled, tiers, singleton, (0., 0.), (0., 0.), False, delay_coefficient)
     cap = max(CAPS, key=lambda c: idle['R', c])
     zg, zs = pooled.gate.z, pooled.depths[-1].all.z
     reference = (tiers[0].setup + zg / singleton[0], tiers[1].setup + zs / singleton[1])
     mu = (tiers[0].throughput(zg), tiers[1].throughput(zs))
-    return Model(tiers, line, cuts, cells, pooled, cap, reference, mu)
+    return Model(tiers, line, cuts, cells, pooled, cap, reference, mu, delay_coefficient)

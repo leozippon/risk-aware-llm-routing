@@ -229,6 +229,21 @@ def test_cuts_and_baseline_information(panel, physics):
     assert model.values_at(0., IDLE)['G', 0] < 0
 
 
+def test_delay_coefficient_moves_the_static_choice_and_defaults_to_the_registered_value(panel, physics):
+    train, rows = panel
+    for row in rows:
+        for cap, obs in row['specialist'].items():
+            obs['correct'] = cap == '4096'
+    default = fit(train, rows, physics)
+    assert default == fit(train, rows, physics, delay_coefficient=.01)
+    cheap, dear = (fit(train, rows, physics, delay_coefficient=c) for c in (1e-6, 10.))
+    assert cheap.choose('static-triage', 'math', 'fresh x', IDLE) == ('S', 4096)
+    assert dear.choose('static-triage', 'math', 'fresh x', IDLE)[1] < 4096
+    for bad in (0, -1., float('nan')):
+        with pytest.raises(ValueError, match='delay coefficient'):
+            fit(train, rows, physics, delay_coefficient=bad)
+
+
 def test_reject_invalid_physics_outcomes_and_telemetry(panel, physics):
     train, rows = panel
     with pytest.raises(ValueError, match='compatible'):

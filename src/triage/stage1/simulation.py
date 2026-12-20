@@ -10,11 +10,11 @@ A resumed stream pays cold setup and decodes its retained prefix to rebuild KV;
 only unfinished fractional token work is discarded. No prefix KV crosses tiers.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
 from math import floor, fsum, inf, isfinite
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from .control import Tier
 
@@ -29,6 +29,24 @@ class ReplayModel(Protocol):
     def tiers(self) -> tuple[Tier, Tier]: ...
 
     def choose(self, policy: str, domain: str, question: str, state: State) -> tuple[str, int]: ...
+
+
+class OpenVisit(NamedTuple):
+    """Observable progress of one unfinished visit; its final length is not exposed."""
+    request: int  # index of the arrival that owns the visit
+    running: bool
+    generated: int  # longest output produced so far, including an evicted prefix
+    decoded: int  # output tokens resident in KV now; zero while waiting
+
+
+class Arrival(NamedTuple):
+    """Everything a dispatcher may use for one request."""
+    index: int
+    time: float
+    domain: str
+    question: str
+    state: State
+    visits: tuple[tuple[OpenVisit, ...], tuple[OpenVisit, ...]]  # gate, specialist
 
 
 class KVCapacityError(ValueError):
@@ -141,6 +159,11 @@ class _Pool:
 
     def state(self) -> tuple[int, int, float]:
         return len(self.active), len(self.waiting), min(self.used / self.tier.capacity, 1.0)
+
+    def visits(self) -> tuple[OpenVisit, ...]:
+        return (*(OpenVisit(v.request.index, True, max(v.retained, floor(v.decoded)), floor(v.decoded))
+                  for v in self.active.values()),
+                *(OpenVisit(v.request.index, False, v.retained, 0) for _, v in self.waiting))
 
     def _fits(self, memory: float) -> bool:
         return memory <= self.tier.capacity * (1.0 + 1e-12)
@@ -273,6 +296,13 @@ def _flag(value: Any, name: str) -> bool:
 def replay(
     events: Sequence[tuple[float, Row]], model: ReplayModel, policy: str,
 ) -> tuple[list[dict], dict]:
+    """Run a policy that sees only the tier counts and KV fractions."""
+    return run(events, model.tiers, lambda a: model.choose(policy, a.domain, a.question, a.state))
+
+
+def run(
+    events: Sequence[tuple[float, Row]], tiers: tuple[Tier, Tier], dispatch: Callable[[Arrival], tuple[str, int]],
+) -> tuple[list[dict], dict]:
     """Return one result per arrival (chronological, with input order at ties).
 
     Resolve both tiers' completions (and enqueue cold referrals) before page
@@ -287,8 +317,8 @@ def replay(
         if type(at) not in (int, float) or not isfinite(at) or at < 0:
             raise ValueError("arrival times must be finite and nonnegative")
     timeline = sorted(events, key=lambda event: event[0])
-    gate = _Pool(model.tiers[0], "gate")
-    expert = _Pool(model.tiers[1], "specialist")
+    gate = _Pool(tiers[0], "gate")
+    expert = _Pool(tiers[1], "specialist")
     results: dict[int, dict] = {}
     now = 0.0
     arrival = 0
@@ -342,7 +372,8 @@ def replay(
         settle()
         if external:
             _, row = timeline[arrival]
-            mode, cap = model.choose(policy, row["domain"], row["question"], (gate.state(), expert.state()))
+            mode, cap = dispatch(Arrival(arrival, now, row["domain"], row["question"],
+                                         (gate.state(), expert.state()), (gate.visits(), expert.visits())))
             if type(cap) is not int or not (
                 (mode == "G" and cap == 0) or (mode in ("R", "S") and cap >= 0 and str(cap) in row["specialist"])
             ):

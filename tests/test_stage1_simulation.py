@@ -168,6 +168,31 @@ def test_generated_footprint_ablation_leaves_the_physical_pool_unchanged():
     assert physical["tiers"]["specialist"]["capacity_mib"] == 12
 
 
+def test_registered_policies_replay_exactly_as_before_the_dispatch_interface():
+    """The digest was computed with the Stage 1 code at 6cd537d, before run() existed."""
+    probe = {**physics()["tiers"]["gate"], "capacity_mib": 32.0, "setup_seconds": 0.5, "max_num_seqs": 3,
+             "measured_rates": {"1": 2.0, "2": 1.5, "3": 1.0}}
+    hardware = {"compatible": True, "tiers": {"gate": {**probe, "measured_rates": {"1": 4.0, "3": 3.0}},
+                                              "specialist": probe}}
+
+    def rows(split):
+        return [{
+            "id": f"{split}{i}", "split": split, "domain": ("math", "code")[i % 2],
+            "question": f"{split} question " + "word " * (i % 5) + str(i),
+            "gate": {**outcome(2 + i % 5, 1 + i % 4, correct=i % 3 == 0), "unresolved": i % 3 == 1},
+            "specialist": {str(cap): outcome(2 + j * (4 + i % 3), 1 + i % 4, correct=i % 4 <= j)
+                           for j, cap in enumerate(CAPS)},
+        } for i in range(12)]
+
+    train, calibration = rows("train"), rows("calibration")
+    model = fit(train, calibration, hardware)
+    events = [(0.375 * i, r) for i, r in enumerate((calibration + train) * 2)]
+    replays = [replay(events, model, policy) for policy in POLICIES]
+    assert sum(p["tiers"]["specialist"]["preemptions"] for _, p in replays) > 0
+    digest = sha256(json.dumps(replays, sort_keys=True).encode()).hexdigest()
+    assert digest == "03db48348a6e7c51725a0c54d82de77a428440b3b775a0536ba1ba2117ff2627"
+
+
 def test_seed_pairs_preserve_marks_gaps_and_actual_arrivals():
     rows = [row(str(i), g=2 + i, s=2 + i) for i in range(4)]
     low = poisson_events(rows, rate=2, count=12, seed=1)
