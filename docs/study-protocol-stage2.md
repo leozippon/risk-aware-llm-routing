@@ -32,7 +32,7 @@ A cell is one tier, cap and domain, for 36 cells over caps 0, 512, 1,024, 2,048,
 
 ## Gate rule and analysis
 
-The panel passes if, on the dev split, fewer than 5% of all visits of both tiers fail to parse and the specialist's paired accuracy gain from cap 0 to cap 4,096 has a 95% normal interval that excludes zero. The interval uses the paired difference per question. Parse failure rates are also reported by cap and by domain, and the gain by domain, but the decision uses the pooled values. A panel that fails is reported and replaced, and that outcome is not a pass.
+The panel passes if, on the dev split, fewer than 5% of all visits of both tiers fail to parse and the specialist's paired accuracy gain from cap 0 to cap 4,096 has a 95% normal interval whose lower end is above zero. The interval uses the paired difference per question. Parse failure rates are also reported by cap and by domain, and the gain by domain, but the decision uses the pooled values. A panel that fails is reported and replaced, and that outcome is not a pass.
 
 For each tier, over all domains and for each domain, the analysis reports accuracy with intervals at every cap, the paired gain from cap 0 at every cap, and a fit of \(\Delta(\ell) = a + b \log_2(1 + \ell/512)\) by least squares on the 0/1 outcomes with standard errors clustered by question and intervals at each cap. For each tier, cap and domain it reports \(E[Z]\), \(E[Z^2]\) and \(E[Z^3]\) of the decoded tokens, the mean prompt and answer lengths, the share of visits cut at the cap and the parse failure rate. For the gate it also reports the unresolved share. Held-out collection happens only after the dev results are frozen and is run with `--heldout`.
 

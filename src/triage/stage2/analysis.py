@@ -2,7 +2,7 @@
 
 The gate (docs/study-protocol-stage2.md) passes when, on the dev split, fewer than
 5% of all visits of both tiers fail to parse and the specialist's paired accuracy
-gain from cap 0 to cap 4,096 has a 95% interval that excludes zero.
+gain from cap 0 to cap 4,096 has a 95% interval whose lower end is above zero.
 
 The quality curve of each tier and domain is fitted as a + b log2(1 + cap/512) by
 least squares on the 0/1 outcomes, with standard errors clustered by question. The
@@ -96,7 +96,7 @@ def gate_check(rows: list[dict]) -> dict:
     """The registered rule on pooled visits, with its parts by cap and by domain."""
     failures = _failure_rate(rows)
     gain = paired_gain(rows, "specialist", *GAIN_CAPS)
-    gain_passed = gain["low"] > 0 or gain["high"] < 0  # The interval excludes zero; the mean gives the sign.
+    gain_passed = gain["low"] > 0  # Reasoning must raise accuracy: the whole interval lies above zero.
     return {"visits": len(rows), "parse_failure_rate": failures, "parse_failure_limit": PARSE_FAILURE_LIMIT,
             "parse_failure_by_cap": {str(cap): _failure_rate(r for r in rows if r["cap"] == cap) for cap in CAPS},
             "parse_failure_by_domain": {d: _failure_rate(r for r in rows if r["domain"] == d) for d in DOMAINS},
