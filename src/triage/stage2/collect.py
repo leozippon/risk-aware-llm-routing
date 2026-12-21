@@ -5,7 +5,9 @@ visits share one queue, longest caps first, and a cell file is written as soon a
 its last visit returns. --resume copies the complete cells of an earlier run of the
 same plan, so a pre-empted job loses only the cells in flight. Code answers are
 graded in the WASI judge while the next tier decodes, and analysis.json follows
-once every cell is graded. Only --heldout opens the held-out split.
+once every cell is graded. --grade-only serves nothing: it grades and analyzes
+the cells that its --resume runs hold between them, which must be every cell of
+the plan. Only --heldout opens the held-out split.
 """
 
 from __future__ import annotations
@@ -61,6 +63,8 @@ def resume_cells(prior: Path, dest: Path, plan: dict, questions: list[dict]) -> 
         rows = read_cell(prior / "cells" / name)  # gzip checks its own CRC.
         if [row["id"] for row in rows] != expected[domain] or any((r["tier"], r["cap"]) != (tier, cap) for r in rows):
             raise ValueError(f"earlier cell {name} does not hold this plan's questions")
+        if (dest / "cells" / name).exists():
+            raise ValueError(f"cell {name} is in more than one earlier run")
         for kind in ("cells", "graded"):
             if (prior / kind / name).is_file():
                 shutil.copyfile(prior / kind / name, dest / kind / name)
@@ -153,16 +157,23 @@ def _run(args) -> None:
         (dest / kind).mkdir(mode=0o700, exist_ok=True)
     questions, questions_sha = panel.load_questions(args.panel, heldout=args.heldout)
     labels, labels_sha = panel.load_labels(args.panel, heldout=args.heldout)
-    weights = {tier: getattr(args, f"{tier}_weights").resolve(strict=True) for tier in inference.TIERS}
-    models = {tier: stage1_inference.model_manifest(path) for tier, path in weights.items()}
-    if any(model["family"] != "qwen3" for model in models.values()):
-        raise ValueError("Stage 2 serves the dense Qwen3 pair")
+    priors = [live._private_dir(path) for path in args.resume]
+    if args.grade_only:  # No weights here: the snapshots are those the earlier runs recorded.
+        weights, models = {}, live._decode(live._blob(priors[0] / "plan.json"))["models"]
+    else:
+        weights = {tier: getattr(args, f"{tier}_weights").resolve(strict=True) for tier in inference.TIERS}
+        models = {tier: stage1_inference.model_manifest(path) for tier, path in weights.items()}
+        if any(model["family"] != "qwen3" for model in models.values()):
+            raise ValueError("Stage 2 serves the dense Qwen3 pair")
     manifest_sha = live._sha(live._blob(args.panel / "manifest.json"))
     plan = make_plan("heldout" if args.heldout else "dev", questions,
                      {"panel_manifest": manifest_sha, "questions": questions_sha, "labels": labels_sha}, models)
     live._write(dest / "plan.json", plan)
-    copied = resume_cells(live._private_dir(args.resume), dest, plan, questions) if args.resume else []
+    copied = [name for prior in priors for name in resume_cells(prior, dest, plan, questions)]
     print(f"stage2-collect: resumed {len(copied)} complete cells", flush=True)
+    missing = [name for name in plan["cells"] if name not in copied]
+    if args.grade_only and missing:
+        raise ValueError(f"--grade-only needs every cell; missing {', '.join(missing)}")
     _judge_smoke(args.judge_dir)
     cpus = usable_cpus()
     print(f"stage2-collect: grading on {cpus} CPUs", flush=True)
@@ -211,16 +222,24 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--panel", required=True, type=Path, help="private Stage 2 panel directory (manifest.json, dev/)")
     for tier in inference.TIERS:
-        parser.add_argument(f"--{tier}-weights", required=True, type=Path, help=f"local dense Qwen3 {tier} snapshot")
+        parser.add_argument(f"--{tier}-weights", type=Path, help=f"local dense Qwen3 {tier} snapshot (not with --grade-only)")
     study = os.environ.get("ROUTING_STAGE1_ROOT")
     parser.add_argument("--judge-dir", type=Path, default=Path(study) / JUDGE_SUBDIR if study else None,
                         required=not study, help="verified WASI runtime (default: the study root's Stage 1 judge)")
     parser.add_argument("--tier", action="append", choices=inference.TIERS,
                         help="collect only this tier (repeatable; default both)")
     parser.add_argument("--heldout", action="store_true", help="open the held-out split instead of dev")
-    parser.add_argument("--resume", type=Path, metavar="ARTIFACTS", help="reuse complete cells of an earlier identical plan")
+    parser.add_argument("--resume", type=Path, action="append", default=[], metavar="ARTIFACTS",
+                        help="reuse complete cells of an earlier identical plan (repeatable; each cell from one run)")
+    parser.add_argument("--grade-only", action="store_true",
+                        help="serve nothing: grade and analyze the cells of the --resume runs, which must hold every cell")
     parser.add_argument("--startup-timeout", type=float, default=STARTUP_SECONDS, help="seconds per server start")
     args = parser.parse_args(argv)
+    weights = [getattr(args, f"{tier}_weights") for tier in inference.TIERS]
+    if args.grade_only and (not args.resume or weights != [None] * len(weights)):
+        parser.error("--grade-only takes --resume runs and no weights")
+    if not args.grade_only and None in weights:
+        parser.error("both weights are required unless --grade-only")
     args.tier = args.tier or list(inference.TIERS)
     os.umask(0o077)
 

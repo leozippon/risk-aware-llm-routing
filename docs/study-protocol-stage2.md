@@ -28,7 +28,7 @@ Each request records the tier, cap, domain, prompt, reasoning, answer and total 
 
 ## Collection
 
-A cell is one tier, cap and domain, for 36 cells over caps 0, 512, 1,024, 2,048, 4,096 and 8,192. One job serves each tier in turn on one A100-80GB with up to 64 concurrent requests, longest caps first, and writes each cell's file atomically as soon as its last request returns. Math and multiple choice are graded by exact comparison. Code is graded in the Stage 1 WASI judge (CPython 3.13 on Wasmtime, 5 s per case and a fixed instruction budget), and a judge failure stops the job rather than counting as a wrong answer. Each answer runs in its own judge process, which first spends about 8 CPU-seconds compiling the runtime, and its watchdog and 5 s case limit are wall-clock time, so grading runs at most one judge per CPU of the job's cgroup quota, not one per CPU the container lists. The gate's code is graded on half of them while the specialist decodes. `--resume` copies the complete cells of an earlier run with a byte-identical plan, so a preempted job loses only the cells in flight. Raw cells are saved before grading, so a job stopped by a judge failure is resumed the same way and repeats only the grading. `--tier gate` or `--tier specialist` splits the work across jobs if needed. When every cell is graded the job writes `analysis.json`.
+A cell is one tier, cap and domain, for 36 cells over caps 0, 512, 1,024, 2,048, 4,096 and 8,192. One job serves each tier in turn on one A100-80GB with up to 64 concurrent requests, longest caps first, and writes each cell's file atomically as soon as its last request returns. Math and multiple choice are graded by exact comparison. Code is graded in the Stage 1 WASI judge (CPython 3.13 on Wasmtime, 5 s per case and a fixed instruction budget), and a judge failure stops the job rather than counting as a wrong answer. Each answer runs in its own judge process, which first spends about 8 CPU-seconds compiling the runtime, and its watchdog and 5 s case limit are wall-clock time, so grading runs at most one judge per CPU of the job's cgroup quota, not one per CPU the container lists. The gate's code is graded on half of them while the specialist decodes. `--resume` copies the complete cells of an earlier run with a byte-identical plan, so a preempted job loses only the cells in flight. Raw cells are saved before grading, so a job stopped by a judge failure is resumed the same way and repeats only the grading, or is graded offline with `--grade-only`. `--resume` can be repeated to merge runs, and a cell held by two of them is refused. `--tier gate` or `--tier specialist` splits the work across jobs if needed. When every cell is graded the job writes `analysis.json`.
 
 ## Gate rule and analysis
 
@@ -65,6 +65,14 @@ scripts/zenith-job.sh start -- scripts/stage2-collect.sh \
 ```
 
 After a preemption, start a new job with the same arguments plus `--resume /personal_fast_storage/routing-stage1/runs/RUN_ID/artifacts`, then use `scripts/zenith-job.sh fetch RUN_ID` to copy the artifacts.
+
+When the fetched runs hold every raw cell between them, they can be graded and analyzed on the Compute machine without a GPU. `--grade-only` takes no weights. It rebuilds the plan from the panel and the model manifest that the first run recorded, so every run must still match it byte for byte, and it stops before grading if any cell is missing. The output directory must exist with mode 0700. Grading starts one judge per usable CPU, so on a shared host limit it with `taskset`.
+
+```bash
+ROUTING_RUN_DIR=~/.local/state/routing/stage2/OUTPUT PYTHONPATH=src taskset -c 0-31 python3 -m triage.stage2.collect \
+  --panel ~/.local/state/routing/stage2/panel --judge-dir ~/.local/state/routing/stage1/judge --grade-only \
+  --resume ~/.local/state/routing/zenith/RUN_ID/artifacts --resume ~/.local/state/routing/zenith/OTHER_RUN_ID/artifacts
+```
 
 ## Runtime
 

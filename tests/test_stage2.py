@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from triage.stage1 import live
 from triage.stage1.inference import ProtocolError
 from triage.stage2 import analysis, answer, collect, grading, inference, panel
 
@@ -231,7 +232,39 @@ def test_resume_copies_only_complete_cells(tmp_path):
         collect.resume_cells(prior, dest, {}, questions)
     (dest / "plan.json").write_text(json.dumps(plan))
     with pytest.raises(ValueError, match="does not hold"):
-        collect.resume_cells(prior, dest, plan, questions[:1] + questions[2:])
+        collect.resume_cells(prior, dest, plan, questions[:2] + questions[3:])
+    with pytest.raises(ValueError, match="more than one earlier run"):
+        collect.resume_cells(prior, dest, plan, questions)
+
+
+def test_grade_only_needs_one_identical_plan_and_every_cell(tmp_path, monkeypatch, capsys):
+    built = panel.build_panel(synthetic_rows(10), [], {"math": 2, "mc": 2, "code": 0})
+    directory = panel.write_panel(tmp_path / "panel", built, {"stage1.jsonl": b"{}\n"}).parent
+    questions, questions_sha = panel.load_questions(directory)
+    hashes = {"panel_manifest": live._sha((directory / "manifest.json").read_bytes()), "questions": questions_sha,
+              "labels": panel.load_labels(directory)[1]}
+    runs = {}
+    for name, models in (("gate", {"recorded": 1}), ("specialist", {"recorded": 1}), ("other", {"recorded": 2})):
+        runs[name] = tmp_path / name
+        (runs[name] / "cells").mkdir(mode=0o700, parents=True)
+        runs[name].chmod(0o700)
+        live._write(runs[name] / "plan.json", collect.make_plan("dev", questions, hashes, models))
+    for tier, cap, domain in collect.all_cells()[:-1]:  # The last specialist cell was never collected.
+        rows = [{"id": row["id"], "tier": tier, "cap": cap} for row in questions if row["domain"] == domain]
+        grading.write_cell(runs[tier] / "cells" / f"{collect.cell_name(tier, cap, domain)}.jsonl.gz", rows)
+
+    def grade_only(*names):
+        dest = tmp_path / f"merged-{len(list(tmp_path.glob('merged-*')))}"
+        dest.mkdir(mode=0o700)
+        monkeypatch.setenv("ROUTING_RUN_DIR", str(dest))
+        with pytest.raises(SystemExit):  # Each stops before the judge, which does not exist here.
+            collect.main(["--panel", str(directory), "--judge-dir", str(tmp_path / "judge"), "--grade-only",
+                          *(arg for name in names for arg in ("--resume", str(runs[name])))])
+        return capsys.readouterr().err
+
+    assert "missing specialist-cap8192-code" in grade_only("gate", "specialist")
+    assert "more than one earlier run" in grade_only("gate", "gate")
+    assert "different plan" in grade_only("gate", "other")
 
 
 def test_gate_check_curve_and_moments():
