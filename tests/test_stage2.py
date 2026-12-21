@@ -11,6 +11,7 @@ from triage.stage1.inference import ProtocolError
 from triage.stage2 import analysis, answer, collect, grading, inference, panel
 
 JUDGE = os.getenv("ROUTING_STAGE1_JUDGE_TEST_RUNTIME", "")
+QWEN3 = os.getenv("ROUTING_QWEN3_TEST_SNAPSHOT", "")
 
 
 class Tokenizer:
@@ -84,14 +85,30 @@ def response(body, output, logprob=-0.1):
 
 
 def test_parser_is_strict():
-    assert answer.parse("math", " \\boxed{-6/8} </answer>\n") == ("valid", "-3/4")
-    assert answer.parse("math", "12</answer>") == ("valid", "12")
-    assert answer.parse("mc", "(C)</answer>") == ("valid", "C")
+    assert answer.parse("math", "> \\boxed{-6/8} </answer>\n") == ("valid", "-3/4")
+    assert answer.parse("math", ">12</answer>") == ("valid", "12")
+    assert answer.parse("mc", ">(C)</answer>") == ("valid", "C")
     assert answer.parse("code", "print(1)\n```") == ("valid", "print(1)")
-    for domain, content in (("math", "3/4"), ("math", "x = 3</answer>"), ("math", "1, 2</answer>"),
-                            ("math", "3</answer> or 4"), ("mc", "B or C</answer>"), ("mc", "K</answer>"),
-                            ("code", "\n```")):
+    for domain, content in (("math", ">3/4"), ("math", ">x = 3</answer>"), ("math", ">1, 2</answer>"),
+                            ("math", ">3</answer> or 4"), ("mc", ">B or C</answer>"), ("mc", ">K</answer>"),
+                            ("mc", "C</answer>"), ("code", "\n```")):
         assert answer.parse(domain, content)[0] != "valid", (domain, content)
+
+
+@pytest.mark.skipif(not QWEN3, reason="set ROUTING_QWEN3_TEST_SNAPSHOT to a local dense Qwen3 snapshot")
+def test_forced_openings_end_on_a_token_boundary():
+    # A forced opening must be a token prefix of the answers the model writes unforced, or the model cannot
+    # continue naturally: "<answer>A" is "<", "answer", ">A" in Qwen3, so a forced ">" broke every letter.
+    prompt = inference.Prompt.load(Path(QWEN3))
+    answers = {"math": ["<answer>12</answer>", "<answer>-3/4</answer>", "<answer>\\boxed{5}</answer>"],
+               "mc": [f"<answer>{letter}</answer>" for letter in "ABCDEFGHIJ"],
+               "code": ["```python\nimport sys\n```", "```python\ndef main():\n    pass\n```", "```python\n# read\n```"]}
+    for domain, texts in answers.items():
+        for cap in (0, 512):
+            cue = prompt.cue_ids(domain, cap)
+            for text in texts:
+                natural = ("\n\n" if cap else "") + text  # Qwen3 writes a blank line after closed reasoning.
+                assert prompt.tokenizer.encode(natural, add_special_tokens=False)[:len(cue)] == cue, (domain, cap, text)
 
 
 def test_exact_grades_and_unparsed_answers():
@@ -133,9 +150,9 @@ def test_code_is_graded_by_the_sandboxed_tests():
 
 def test_forced_answer_after_the_cap(prompt):
     body = inference.request(prompt, "What is 3 over 4?", "math", "gate", 512)
-    output, _ = simulate(prompt, body, ids("a") * 512 + ids("3/4</answer>more"))
+    output, _ = simulate(prompt, body, ids("a") * 512 + ids(">3/4</answer>more"))
     cue = prompt.cue_ids("math", 512)
-    assert output == ids("a") * 512 + [prompt.end] + cue + ids("3/4</answer>") + [prompt.eos]
+    assert output == ids("a") * 512 + [prompt.end] + cue + ids(">3/4</answer>") + [prompt.eos]
     row = inference.decode(response(body, output), body, prompt, "math", 0.0)
     assert (row["parse_status"], row["answer"], row["reasoning_tokens"], row["reasoning_truncated"]) == ("valid", "3/4", 512, True)
     assert row["low_decile_confidence"] == pytest.approx(math.exp(-0.1)) and row["unresolved"] is False
@@ -200,15 +217,16 @@ def test_heldout_split_is_isolated(tmp_path):
         panel.write_panel(directory, built, {})
 
 
-def test_resume_copies_only_complete_cells(tmp_path):
+def test_resume_copies_only_complete_cells_of_the_same_plan(tmp_path, capsys):
     questions = [{"id": f"{domain}{i}", "domain": domain, "question": "q"} for domain in answer.DOMAINS for i in range(2)]
-    plan = {"plan": 1}
-    prior, dest = tmp_path / "prior", tmp_path / "dest"
-    for run in (prior, dest):
+    plan = collect.make_plan("dev", questions, {}, {tier: tier for tier in inference.TIERS})
+    changed = json.loads(json.dumps(plan))
+    changed["protocol"]["open"]["math"] = "<answer>"  # A new math answer format.
+    prior, dest, other = tmp_path / "prior", tmp_path / "dest", tmp_path / "other"
+    for run, run_plan in ((prior, plan), (dest, plan), (other, changed)):
         for kind in ("cells", "graded"):
             (run / kind).mkdir(parents=True)
-    (prior / "plan.json").write_text(json.dumps(plan))
-    (dest / "plan.json").write_text(json.dumps(plan))
+        (run / "plan.json").write_text(json.dumps(run_plan))
 
     class Client:
         def __init__(self):
@@ -222,49 +240,53 @@ def test_resume_copies_only_complete_cells(tmp_path):
     collect.run_tier(first, questions, [("gate", 0, "mc"), ("gate", 512, "math")], prior, 4)
     assert sorted(first.calls) == [("math", 512)] * 2 + [("mc", 0)] * 2
     (prior / "cells" / "gate-cap8192-code.jsonl.gz.tmp").write_bytes(b"partial")  # A cell cut off mid-write.
-    assert collect.resume_cells(prior, dest, json.loads((dest / "plan.json").read_text()), questions) == [
-        "gate-cap0-mc", "gate-cap512-math"]
+    assert collect.resume_cells(prior, dest, questions) == ["gate-cap0-mc", "gate-cap512-math"]
     rows = grading.read_cell(dest / "cells" / "gate-cap0-mc.jsonl.gz")
     assert [(r["id"], r["tier"], r["cap"]) for r in rows] == [("mc0", "gate", 0), ("mc1", "gate", 0)]
+    assert collect.resume_cells(prior, other, questions) == ["gate-cap0-mc"]
+    assert "different plan: gate-cap512-math" in capsys.readouterr().out
+    assert not (other / "cells" / "gate-cap512-math.jsonl.gz").exists()
 
-    (dest / "plan.json").write_text(json.dumps({"plan": 2}))
-    with pytest.raises(ValueError, match="different plan"):
-        collect.resume_cells(prior, dest, {}, questions)
-    (dest / "plan.json").write_text(json.dumps(plan))
     with pytest.raises(ValueError, match="does not hold"):
-        collect.resume_cells(prior, dest, plan, questions[:2] + questions[3:])
+        collect.resume_cells(prior, dest, questions[:2] + questions[3:])
     with pytest.raises(ValueError, match="more than one earlier run"):
-        collect.resume_cells(prior, dest, plan, questions)
+        collect.resume_cells(prior, dest, questions)
 
 
-def test_grade_only_needs_one_identical_plan_and_every_cell(tmp_path, monkeypatch, capsys):
+def test_grade_only_merges_cells_of_the_same_plan_and_needs_every_cell(tmp_path, monkeypatch, capsys):
     built = panel.build_panel(synthetic_rows(10), [], {"math": 2, "mc": 2, "code": 0})
     directory = panel.write_panel(tmp_path / "panel", built, {"stage1.jsonl": b"{}\n"}).parent
     questions, questions_sha = panel.load_questions(directory)
     hashes = {"panel_manifest": live._sha((directory / "manifest.json").read_bytes()), "questions": questions_sha,
               "labels": panel.load_labels(directory)[1]}
+    plan = collect.make_plan("dev", questions, hashes, {tier: tier for tier in inference.TIERS})
+    earlier = json.loads(json.dumps(plan))
+    earlier["protocol"]["open"].update(math="<answer>", mc="<answer>")  # The former forced opening.
     runs = {}
-    for name, models in (("gate", {"recorded": 1}), ("specialist", {"recorded": 1}), ("other", {"recorded": 2})):
+    for name, run_plan, domains in (("old", earlier, answer.DOMAINS), ("new", plan, ("math", "mc"))):
         runs[name] = tmp_path / name
         (runs[name] / "cells").mkdir(mode=0o700, parents=True)
         runs[name].chmod(0o700)
-        live._write(runs[name] / "plan.json", collect.make_plan("dev", questions, hashes, models))
-    for tier, cap, domain in collect.all_cells()[:-1]:  # The last specialist cell was never collected.
-        rows = [{"id": row["id"], "tier": tier, "cap": cap} for row in questions if row["domain"] == domain]
-        grading.write_cell(runs[tier] / "cells" / f"{collect.cell_name(tier, cap, domain)}.jsonl.gz", rows)
+        live._write(runs[name] / "plan.json", run_plan)
+        for tier, cap, domain in collect.all_cells():
+            if domain in domains:
+                rows = [{"id": row["id"], "tier": tier, "cap": cap} for row in questions if row["domain"] == domain]
+                grading.write_cell(runs[name] / "cells" / f"{collect.cell_name(tier, cap, domain)}.jsonl.gz", rows)
 
     def grade_only(*names):
         dest = tmp_path / f"merged-{len(list(tmp_path.glob('merged-*')))}"
         dest.mkdir(mode=0o700)
         monkeypatch.setenv("ROUTING_RUN_DIR", str(dest))
-        with pytest.raises(SystemExit):  # Each stops before the judge, which does not exist here.
+        with pytest.raises(SystemExit):  # Every call stops at the judge at the latest, which does not exist here.
             collect.main(["--panel", str(directory), "--judge-dir", str(tmp_path / "judge"), "--grade-only",
                           *(arg for name in names for arg in ("--resume", str(runs[name])))])
-        return capsys.readouterr().err
+        output = capsys.readouterr()
+        return output.out + output.err
 
-    assert "missing specialist-cap8192-code" in grade_only("gate", "specialist")
-    assert "more than one earlier run" in grade_only("gate", "gate")
-    assert "different plan" in grade_only("gate", "other")
+    assert "missing gate-cap0-math" in grade_only("old")
+    assert "more than one earlier run" in grade_only("new", "new")
+    merged = grade_only("old", "new")  # Old code cells and new math and multiple-choice cells.
+    assert "resumed 36 complete cells" in merged and "could not score" in merged
 
 
 def test_gate_check_curve_and_moments():

@@ -2,12 +2,14 @@
 
 A cell is one (tier, cap, domain). Each tier gets one vLLM server. All of its pending
 visits share one queue, longest caps first, and a cell file is written as soon as
-its last visit returns. --resume copies the complete cells of an earlier run of the
-same plan, so a pre-empted job loses only the cells in flight. Code answers are
-graded in the WASI judge while the next tier decodes, and analysis.json follows
-once every cell is graded. --grade-only serves nothing: it grades and analyzes
-the cells that its --resume runs hold between them, which must be every cell of
-the plan. Only --heldout opens the held-out split.
+its last visit returns. --tier and --domain limit the cells a job decodes. --resume
+copies the complete cells of earlier runs whose plan for that cell is the same, so
+a pre-empted job loses only the cells in flight and a domain collected again
+replaces only its own cells. Code answers are graded in the WASI judge while the
+next tier decodes, and analysis.json follows once every cell is graded.
+--grade-only serves nothing: it grades and analyzes the cells that its --resume
+runs hold between them, which must be every cell of the plan. Only --heldout opens
+the held-out split.
 """
 
 from __future__ import annotations
@@ -50,15 +52,35 @@ def make_plan(split: str, questions: list[dict], hashes: dict, models: dict) -> 
             "cells": [cell_name(*cell) for cell in all_cells()]}
 
 
-def resume_cells(prior: Path, dest: Path, plan: dict, questions: list[dict]) -> list[str]:
-    """Copy whole cells, raw and graded, of an earlier run of the identical plan."""
-    if live._blob(prior / "plan.json") != (dest / "plan.json").read_bytes():
-        raise ValueError("the earlier run used a different plan")
+def cell_plan(plan: dict, tier: str, domain: str) -> dict:
+    """The parts of a plan that determine one cell's visits.
+
+    These are the inputs, the split and every shared setting, the tier's model, and
+    of each per-domain protocol entry (prompt, answer format, window) only the
+    cell's domain. A change to one domain's answer format leaves the other cells valid.
+    """
+    protocol = {key: value[domain] if isinstance(value, dict) and value.keys() == set(answer.DOMAINS) else value
+                for key, value in plan["protocol"].items()}
+    return {key: value for key, value in plan.items() if key != "cells"} | {
+        "protocol": protocol, "questions_per_domain": plan["questions_per_domain"][domain],
+        "models": plan["models"][tier]}
+
+
+def resume_cells(prior: Path, dest: Path, questions: list[dict]) -> list[str]:
+    """Copy whole cells, raw and graded, of an earlier run whose plan for that cell is the same.
+
+    A cell collected under a different plan is never copied, only listed, so it is
+    collected again or, with --grade-only, reported missing.
+    """
+    earlier, plan = (live._decode(live._blob(run / "plan.json")) for run in (prior, dest))
     expected = {domain: [row["id"] for row in questions if row["domain"] == domain] for domain in answer.DOMAINS}
-    copied = []
+    copied, stale = [], []
     for tier, cap, domain in all_cells():
         name = f"{cell_name(tier, cap, domain)}.jsonl.gz"
         if not (prior / "cells" / name).is_file():
+            continue
+        if cell_plan(earlier, tier, domain) != cell_plan(plan, tier, domain):
+            stale.append(name.removesuffix(".jsonl.gz"))
             continue
         rows = read_cell(prior / "cells" / name)  # gzip checks its own CRC.
         if [row["id"] for row in rows] != expected[domain] or any((r["tier"], r["cap"]) != (tier, cap) for r in rows):
@@ -69,6 +91,9 @@ def resume_cells(prior: Path, dest: Path, plan: dict, questions: list[dict]) -> 
             if (prior / kind / name).is_file():
                 shutil.copyfile(prior / kind / name, dest / kind / name)
         copied.append(name.removesuffix(".jsonl.gz"))
+    if stale:
+        print(f"stage2-collect: left out the cells of {prior} collected under a different plan: {', '.join(stale)}",
+              flush=True)
     return copied
 
 
@@ -169,7 +194,7 @@ def _run(args) -> None:
     plan = make_plan("heldout" if args.heldout else "dev", questions,
                      {"panel_manifest": manifest_sha, "questions": questions_sha, "labels": labels_sha}, models)
     live._write(dest / "plan.json", plan)
-    copied = [name for prior in priors for name in resume_cells(prior, dest, plan, questions)]
+    copied = [name for prior in priors for name in resume_cells(prior, dest, questions)]
     print(f"stage2-collect: resumed {len(copied)} complete cells", flush=True)
     missing = [name for name in plan["cells"] if name not in copied]
     if args.grade_only and missing:
@@ -183,7 +208,7 @@ def _run(args) -> None:
         grading_done: Future | None = None
         tiers = [tier for tier in inference.TIERS if tier in args.tier]
         for index, tier in enumerate(tiers):
-            pending = [cell for cell in all_cells() if cell[0] == tier
+            pending = [cell for cell in all_cells() if cell[0] == tier and cell[2] in args.domain
                        and not (dest / "cells" / f"{cell_name(*cell)}.jsonl.gz").exists()]
             if not pending:
                 continue
@@ -228,9 +253,12 @@ def main(argv=None) -> None:
                         required=not study, help="verified WASI runtime (default: the study root's Stage 1 judge)")
     parser.add_argument("--tier", action="append", choices=inference.TIERS,
                         help="collect only this tier (repeatable; default both)")
+    parser.add_argument("--domain", action="append", choices=answer.DOMAINS,
+                        help="collect only this domain (repeatable; default all)")
     parser.add_argument("--heldout", action="store_true", help="open the held-out split instead of dev")
     parser.add_argument("--resume", type=Path, action="append", default=[], metavar="ARTIFACTS",
-                        help="reuse complete cells of an earlier identical plan (repeatable; each cell from one run)")
+                        help="reuse complete cells of earlier runs whose plan for the cell is the same "
+                             "(repeatable; each cell from one run)")
     parser.add_argument("--grade-only", action="store_true",
                         help="serve nothing: grade and analyze the cells of the --resume runs, which must hold every cell")
     parser.add_argument("--startup-timeout", type=float, default=STARTUP_SECONDS, help="seconds per server start")
@@ -241,6 +269,7 @@ def main(argv=None) -> None:
     if not args.grade_only and None in weights:
         parser.error("both weights are required unless --grade-only")
     args.tier = args.tier or list(inference.TIERS)
+    args.domain = args.domain or list(answer.DOMAINS)
     os.umask(0o077)
 
     def stop(signum, _frame):

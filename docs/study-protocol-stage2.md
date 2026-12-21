@@ -20,15 +20,15 @@ The panel builder writes `manifest.json`, `dev/` and `heldout/`, each split hold
 
 ## Answer format and caps
 
-Each domain has a fixed system message that asks for one final answer in a fixed form: `<answer>` and `</answer>` around one exact number for math or one option letter for multiple choice, and one fenced `python` block that reads stdin and writes stdout for code. The parser is strict. Text must end at the first closing marker apart from whitespace. Math accepts one rational, optionally inside one `\boxed{}`, multiple choice accepts one letter, and code accepts any nonempty program. Anything else is a parse failure and is graded wrong.
+Each domain has a fixed system message that asks for one final answer in a fixed form: `<answer>` and `</answer>` around one exact number for math or one option letter for multiple choice, and one fenced `python` block that reads stdin and writes stdout for code. The parser is strict. Text must end at the first closing marker apart from whitespace, and a math or multiple-choice answer must begin with the `>` that ends the opening tag. Math accepts one rational, optionally inside one `\boxed{}`, multiple choice accepts one letter, and code accepts any nonempty program. Anything else is a parse failure and is graded wrong.
 
-Cap 0 uses the chat template's closed non-thinking block. A positive cap uses vLLM 0.22.0's native `thinking_token_budget`, which ends reasoning at the cap. A per-request logits processor then forces the answer opening (`<answer>` or the code fence) after the reasoning end, blocks the end-of-message token until a closing marker appears, and forces it right after the first close. The answer window, counted from the reasoning end and including the forced opening and the final token, is 64 tokens for math and multiple choice and 1,024 for code. If it fills, the visit ends without a close and counts as a parse failure. A truncated visit gets exactly one forced answer, and nothing is retried. Decoding is greedy with seed 0, as in Stage 1, with prefix caching off.
+Cap 0 uses the chat template's closed non-thinking block. A positive cap uses vLLM 0.22.0's native `thinking_token_budget`, which ends reasoning at the cap. A per-request logits processor then forces the answer opening after the reasoning end, blocks the end-of-message token until a closing marker appears, and forces it right after the first close. The forced opening is the code fence, or `<answer` without its final `>`. The Qwen3 tokenizer merges `>` with the character after it (`>A` for every option letter, `>-`, `>\`, `>$`), so the model writes the `>` itself as part of the answer's first token. The answer window, counted from the reasoning end and including the forced opening and the final token, is 64 tokens for math and multiple choice and 1,024 for code. If it fills, the visit ends without a close and counts as a parse failure. A truncated visit gets exactly one forced answer, and nothing is retried. Decoding is greedy with seed 0, as in Stage 1, with prefix caching off.
 
 Each request records the tier, cap, domain, prompt, reasoning, answer and total decoded tokens, whether reasoning reached the cap, whether the answer window filled, the parse status and the grade. The gate also records the mean probability of the lowest tenth of its written answer tokens and the unresolved signal (no parsed answer, or that mean below 0.5), as in Stage 1. Before collection each server must pass synthetic probes: a forced probe at caps 0 and 2 that checks the native cap, the forced opening and the window token by token, and natural cap 0 probes for math and code that must close a parseable answer.
 
 ## Collection
 
-A cell is one tier, cap and domain, for 36 cells over caps 0, 512, 1,024, 2,048, 4,096 and 8,192. One job serves each tier in turn on one A100-80GB with up to 64 concurrent requests, longest caps first, and writes each cell's file atomically as soon as its last request returns. Math and multiple choice are graded by exact comparison. Code is graded in the Stage 1 WASI judge (CPython 3.13 on Wasmtime, 5 s per case and a fixed instruction budget), and a judge failure stops the job rather than counting as a wrong answer. Each answer runs in its own judge process, which first spends about 8 CPU-seconds compiling the runtime, and its watchdog and 5 s case limit are wall-clock time, so grading runs at most one judge per CPU of the job's cgroup quota, not one per CPU the container lists. The gate's code is graded on half of them while the specialist decodes. `--resume` copies the complete cells of an earlier run with a byte-identical plan, so a preempted job loses only the cells in flight. Raw cells are saved before grading, so a job stopped by a judge failure is resumed the same way and repeats only the grading, or is graded offline with `--grade-only`. `--resume` can be repeated to merge runs, and a cell held by two of them is refused. `--tier gate` or `--tier specialist` splits the work across jobs if needed. When every cell is graded the job writes `analysis.json`.
+A cell is one tier, cap and domain, for 36 cells over caps 0, 512, 1,024, 2,048, 4,096 and 8,192. One job serves each tier in turn on one A100-80GB with up to 64 concurrent requests, longest caps first, and writes each cell's file atomically as soon as its last request returns. Math and multiple choice are graded by exact comparison. Code is graded in the Stage 1 WASI judge (CPython 3.13 on Wasmtime, 5 s per case and a fixed instruction budget), and a judge failure stops the job rather than counting as a wrong answer. Each answer runs in its own judge process, which first spends about 8 CPU-seconds compiling the runtime, and its watchdog and 5 s case limit are wall-clock time, so grading runs at most one judge per CPU of the job's cgroup quota, not one per CPU the container lists. The gate's code is graded on half of them while the specialist decodes. `--resume` copies the complete cells of an earlier run whose plan for that cell is the same, so a preempted job loses only the cells in flight. A cell's plan is the panel inputs, every shared setting, the tier's model and the domain's prompt, answer format and window. A cell collected under a different plan is listed and never copied. Raw cells are saved before grading, so a job stopped by a judge failure is resumed the same way and repeats only the grading, or is graded offline with `--grade-only`. `--resume` can be repeated to merge runs, and a cell held by two of them is refused. `--tier` and `--domain` limit a job to some tiers or domains, to split the work across jobs or to collect again only the domains whose format changed. When every cell is graded the job writes `analysis.json`.
 
 ## Gate rule and analysis
 
@@ -66,12 +66,36 @@ scripts/zenith-job.sh start -- scripts/stage2-collect.sh \
 
 After a preemption, start a new job with the same arguments plus `--resume /personal_fast_storage/routing-stage1/runs/RUN_ID/artifacts`, then use `scripts/zenith-job.sh fetch RUN_ID` to copy the artifacts.
 
-When the fetched runs hold every raw cell between them, they can be graded and analyzed on the Compute machine without a GPU. `--grade-only` takes no weights. It rebuilds the plan from the panel and the model manifest that the first run recorded, so every run must still match it byte for byte, and it stops before grading if any cell is missing. The output directory must exist with mode 0700. Grading starts one judge per usable CPU, so on a shared host limit it with `taskset`.
+When the fetched runs hold every raw cell between them, they can be graded and analyzed on the Compute machine without a GPU. `--grade-only` takes no weights. It rebuilds the plan from the panel and the model manifest that the first run recorded, takes from each run only the cells collected under that plan, and stops before grading if any cell is missing. The output directory must exist with mode 0700. Grading starts one judge per usable CPU, so on a shared host limit it with `taskset`.
 
 ```bash
 ROUTING_RUN_DIR=~/.local/state/routing/stage2/OUTPUT PYTHONPATH=src taskset -c 0-31 python3 -m triage.stage2.collect \
   --panel ~/.local/state/routing/stage2/panel --judge-dir ~/.local/state/routing/stage1/judge --grade-only \
   --resume ~/.local/state/routing/zenith/RUN_ID/artifacts --resume ~/.local/state/routing/zenith/OTHER_RUN_ID/artifacts
+```
+
+The first dev collection forced `<answer>` with its final `>`, so its math and multiple-choice cells are collected again. Its 12 code cells keep their plan and stay valid. One job per tier collects the 12 math and multiple-choice cells.
+
+```bash
+scripts/zenith-job.sh start -- scripts/stage2-collect.sh \
+  --panel /personal_fast_storage/routing-stage1/stage2-panel \
+  --gate-weights /personal_fast_storage/routing-stage0-20261209/models/gate \
+  --specialist-weights /personal_fast_storage/routing-stage0-20261209/models/specialist \
+  --tier specialist --domain math --domain mc
+scripts/zenith-job.sh start -- scripts/stage2-collect.sh \
+  --panel /personal_fast_storage/routing-stage1/stage2-panel \
+  --gate-weights /personal_fast_storage/routing-stage0-20261209/models/gate \
+  --specialist-weights /personal_fast_storage/routing-stage0-20261209/models/specialist \
+  --tier gate --domain math --domain mc
+```
+
+After both jobs are fetched, the merge takes the graded code cells from the first collection's offline grade and the new cells from the two runs, and lists the old math and multiple-choice cells as left out.
+
+```bash
+ROUTING_RUN_DIR=~/.local/state/routing/stage2/OUTPUT PYTHONPATH=src taskset -c 0-31 python3 -m triage.stage2.collect \
+  --panel ~/.local/state/routing/stage2/panel --judge-dir ~/.local/state/routing/stage1/judge --grade-only \
+  --resume ~/.local/state/routing/stage2/dev-graded --resume ~/.local/state/routing/zenith/SPECIALIST_RUN_ID/artifacts \
+  --resume ~/.local/state/routing/zenith/GATE_RUN_ID/artifacts
 ```
 
 ## Runtime

@@ -4,6 +4,11 @@ Every visit ends with a final answer that the engine opens itself. Right after t
 reasoning block closes (or at once at cap 0) the logits processor forces OPEN, the
 model writes the answer, and the first CLOSE makes the processor force EOS. The
 parser reads only the text between OPEN and the first CLOSE.
+
+The forced tag opening stops before its final ">". The Qwen3 tokenizer merges ">"
+with the next character (">A" for every option letter, ">-", ">\\", ">$"), so a
+forced lone ">" would leave the model no natural token for the answer's first
+character. The model writes the merged token itself, and the parser requires the ">".
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ INSTRUCTIONS = {
     "code": "Solve the programming problem with a Python 3 program that reads standard input and writes standard "
             "output. End your response with the complete program in one ```python fenced block and write nothing after it.",
 }
-OPEN = {"math": "<answer>", "mc": "<answer>", "code": "```python\n"}
+OPEN = {"math": "<answer", "mc": "<answer", "code": "```python\n"}
 CLOSE = {"math": "</answer>", "mc": "</answer>", "code": "\n```"}
 # Tokens after the reasoning end, counting the forced opening, the answer, its close and EOS.
 ANSWER_TOKENS = {"math": 64, "mc": 64, "code": 1024}
@@ -49,6 +54,7 @@ def parse(domain: str, content: str) -> tuple[str, str | None]:
     """Return (status, answer) for the text written after the forced opening.
 
     The answer is the text before the first CLOSE. Only whitespace may follow it.
+    Math and multiple choice answers start with the ">" that ends the opening tag.
     Math accepts one rational literal, optionally inside one \\boxed{}. Multiple
     choice accepts one letter A to J. Code accepts any nonempty program text.
     """
@@ -61,7 +67,9 @@ def parse(domain: str, content: str) -> tuple[str, str | None]:
         return "invalid", None
     if domain == "code":
         return ("valid", body) if body.strip() else ("invalid", None)
-    body = body.strip()
+    if not body.startswith(">"):
+        return "invalid", None
+    body = body[1:].strip()
     if domain == "mc":
         letter = _LETTER.fullmatch(body)
         return ("valid", letter[1]) if letter else ("invalid", None)
