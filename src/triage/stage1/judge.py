@@ -16,6 +16,7 @@ import errno
 import hashlib
 import importlib
 import json
+import os
 from pathlib import Path
 import re
 import signal
@@ -319,3 +320,6 @@ if __name__ == "__main__":
         sys.exit("Invalid judge worker request.")
     result = _score_worker(program, test_cases, Path(sys.argv[2]), Path(sys.argv[3]))
     print(json.dumps(asdict(result)), flush=True)
+    # Skip interpreter teardown: a Wasmtime tokio thread can panic during it and abort
+    # the worker (SIGABRT) after the result is already written.
+    os._exit(0)
