@@ -1,6 +1,6 @@
 # Two-tier service experiments
 
-The [problem formulation](problem-formulation.md) of 2026-12-21 supersedes the Stage 1 controller design. It models the automatic endpoint as a fluid program over tiers, reasoning caps and referral under slot and KV-memory limits, and states the theorems and the validation plan that the next stage tests.
+The [problem formulation](problem-formulation.md) of 2026-12-21 supersedes the Stage 1 controller design. It models the automatic endpoint as a fluid program over tiers, reasoning caps and referral under slot and KV-memory limits, and states the theorems, among them four load phases of the specialist's reasoning cap, and the validation plan that the next stage tests.
 
 Stage 1 opens the shared KV pool to concurrent requests and changes the difficulty panel and reasoning budgets. Its [study protocol](study-protocol-stage1.md) separates the compatibility and calibration checks from held-out simulation and live validation. The [allocator probe](results/stage1-physics.md) measured both growth slopes and sustained eight-stream service rates on A100. It observed admission delays without preemptions. Stage 0 evidence below applies to one active stream per tier, not to the new system.
 
