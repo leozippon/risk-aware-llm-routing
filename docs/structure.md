@@ -85,7 +85,7 @@ Setting. One class has arrival rate \(n\rho\Lambda\). The gate offers one action
 - (H3) \(\Delta_s\) is differentiable.
 - (H4) For parts (c) to (e), \(\Delta_s\) is strictly concave as a function of \(S\).
 
-The balance cap \(\bar\ell\) solves \(f(\bar\ell)=\mu/b\). If \(f>\mu/b\) on the whole interval put \(\bar\ell=\ell_{\min}\), and if \(f<\mu/b\) put \(\bar\ell=\ell_{\max}\). By (a) \(f\) is strictly increasing, so \(\bar\ell\) is unique, \(y=b/S\) for \(\ell\le\bar\ell\) and \(y=\mu/F\) for \(\ell\ge\bar\ell\).
+The balance cap \(\bar\ell\) solves \(f(\bar\ell)=\mu/b\). If \(f>\mu/b\) on the whole interval put \(\bar\ell=\ell_{\min}\), and if \(f<\mu/b\) on the whole interval put \(\bar\ell=\ell_{\max}\). By (a) \(f\) is strictly increasing, so \(\bar\ell\) is unique, \(y=b/S\) for \(\ell\le\bar\ell\) where \(f\le\mu/b\) and \(y=\mu/F\) for \(\ell\ge\bar\ell\) where \(f\ge\mu/b\). In the first convention case only the memory case of (iii) below applies, and in the second only the slot case.
 
 ### Derivatives and the kink
 
@@ -214,7 +214,7 @@ Example 1, a cap mix that lengthens with load. Take \(\mu=2.1\) and \(\Lambda_A=
 - On \([0.36,0.4]\) both rows bind and B is displaced, with short rate \(0.8-2\rho\), long rate \(3\rho-0.8\) and B rate \(1.8-4\rho\). Prices \((1.6,0.8,0.6,0)\).
 - From \(\hat\rho=0.4\) the solution is A at the long cap at rate 0.4 and B at 0.2, with prices \((3.1,0.2,0,0)\).
 
-The share of A's served requests at the long cap is 1, falls to 7/9 at \(\rho=0.36\) and returns to 1 at \(\rho=0.4\). Each displaced B request frees memory and slots in the ratio 2.5, above the pool's 2.1, and A takes up the freed memory only by moving to the long cap, whose marginal memory per slot is 3. This needs two priced rows, as (b) requires.
+The share of A's served requests at the long cap is 1, falls to 7/9 at \(\rho=0.36\) and returns to 1 at \(\rho=0.4\). Each displaced B request frees memory and slots in the ratio 2.5, above the pool's 2.1, and A takes up the freed memory only by moving to the long cap, whose marginal memory per slot is 3. This needs the priced row to change, as (b) requires.
 
 Example 2, a binding row that returns to memory. Take \(\mu=2\), \(\Lambda_A=1\) and \(\Lambda_B=0.2\). Class A has a short cap \((1,1,2)\) and a long cap \((2,5,3)\), and class B, a long-prompt class, has one action \((1,3,7)\).
 
@@ -291,8 +291,7 @@ Proposition 11 gives a weaker form of Conjecture 7 by two devices. Margins of or
 2. Removing the pauses. Even at the \(\sqrt{n\log n}\) order this needs a recovery argument after an overflow, which also settles stability.
 3. Re-solving with estimates. Prices that depend on the history make each split depend on it, so starts are no longer a thinned Poisson process and Proposition 6(b) does not apply.
 4. Deterministic tracking of ties. It has not been shown to do no worse than random splitting.
-
-The proof of Proposition 11 uses its stated discipline. The engine's default rule admits in arrival order and coincides with it off \(\mathcal E\). On \(\mathcal E\) the proof also uses that the oldest request's visit always runs, which the default rule has not been shown to guarantee.
+5. The default scheduling rule. Proposition 11 assumes oldest-first service. The default rule admits in arrival order and coincides with it off \(\mathcal E\), but on \(\mathcal E\) it has not been shown to keep the oldest request's visit running.
 
 ## Proposition 8. Value of estimation precision
 
