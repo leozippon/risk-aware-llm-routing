@@ -25,16 +25,28 @@ exactly, so the menu program and the band test at the interpolated balance cap a
 and band membership does not depend on the coordinate. Only the reported balance cap
 and the elasticities do.
 
-Each tier runs at the physics probe's per-stream rate at its slot count (the last
-measured knot beyond eight), held constant as A2 assumes. Pools are scaled by the
-effective memory factor u, which is 1 for the T1 bound.
+The per-stream rate r(N) falls with the number N of running visits, as in the
+formulation's rate sketch. The gate's interpolates the physics probe's measured knots.
+The specialist's is fitted to the Stage 1 capacity test (capacity_physics), which ran
+it at 1 to 32 visits. The program has one rate per row, so it takes one of two modes.
+
+- The T1 bound: full pools, slot rows at r(b) and memory rows and the delay at the
+  single-visit rate r(1), which keeps the bound valid when N r(N) is nondecreasing and
+  concave.
+- A prediction at effective memory factor u: pools scaled by u, slot rows at r(b), and
+  each action's memory row and delay at r(N_a), where N_a = min(b, u mu / f), at least
+  one, is the running count of a tier that the action alone saturates. Such a tier
+  completes N_a r(N_a) / E[Z] visits per second when setup is negligible, as the sketch
+  states, and the band test's memory elasticity just above the balance cap becomes
+  eps_S + e (eps_F - eps_S), with e the elasticity of N r(N).
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import math
+from statistics import fmean
 from typing import NamedTuple
 
 import numpy as np
@@ -390,14 +402,69 @@ def physics_tiers(physics: dict) -> tuple[Tier, Tier]:
     return Tier.from_probe(physics["tiers"]["gate"]), Tier.from_probe(physics["tiers"]["specialist"])
 
 
+Rate = Callable[[float], float]  # Per-stream decode rate [tokens/s] with N visits running.
+
+
+def probe_rate(tier: Tier) -> Rate:
+    """Linear between the probe's measured knots and constant beyond them, as Tier.rate, for any real N."""
+    running, rates = zip(*tier.knots)
+    return lambda n: float(np.interp(n, running, rates))
+
+
+@dataclass(frozen=True)
+class StepLaw:
+    """r(N) = 1/(step + slope N): each running visit adds slope seconds to every decode step.
+
+    N r(N) then rises and is concave, with elasticity step/(step + slope N), which falls with N.
+    """
+
+    step: float  # [s/token]
+    slope: float  # [s/token per running visit]
+
+    def __call__(self, running: float) -> float:
+        return 1 / (self.step + self.slope * running)
+
+
+def capacity_physics(aggregate: dict) -> tuple[StepLaw, float]:
+    """The specialist's rate law and effective memory factor u from the Stage 1 capacity test.
+
+    aggregate is the test's aggregate.json. Each cell records the per-stream rate at
+    each running count and the seconds spent there. Seconds per token are fitted as
+    step + slope N by least squares weighted by those seconds, over every cell and
+    count. u is the mean share of the KV pool in use over the cells where memory bound.
+    """
+    try:
+        if aggregate["complete"] is not True:
+            raise ValueError("the capacity test is not complete")
+        summaries = [cell["summary"] for cell in aggregate["cells"]]
+        points = [(int(n), _number(v["seconds"], "seconds at a running count"),
+                   _number(v["tokens_per_stream_second"], "per-stream rate", TOLERANCE))
+                  for summary in summaries for n, v in summary["stream_rate_by_running"].items()]
+        memory = [_number(s["mean_kv_fraction"], "KV fraction", TOLERANCE, 1.)
+                  for s in summaries if s["binding"] == "memory"]
+        if not memory:
+            raise ValueError("no cell where memory bound")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"malformed capacity aggregate: {exc}") from exc
+    running, seconds, rates = (np.asarray(x, float) for x in zip(*points))
+    slope, step = np.polyfit(running, 1 / rates, 1, w=np.sqrt(seconds))
+    if not (step > 0 and slope >= 0):
+        raise ValueError(f"capacity rates do not fall with the running count: step {step}, slope {slope}")
+    return StepLaw(float(step), float(slope)), fmean(memory)
+
+
 def _on(tier: int, value, empty) -> tuple:
     """A pair by tier that holds value on one tier and empty on the other."""
     return (value, empty) if tier == GATE else (empty, value)
 
 
-def build(analysis: dict, plan: dict, tiers: tuple[Tier, Tier], domains: Sequence[str], *,
-          specialist_slots: int, pool_fraction: float, memory_factor: float = 1., delay_cost: float = 0.) -> Instance:
-    """The program on a dev run: classes are domains in the panel's mix, the gate as probed."""
+def build(analysis: dict, plan: dict, tiers: tuple[Tier, Tier], rates: tuple[Rate, Rate], domains: Sequence[str], *,
+          specialist_slots: int, pool_fraction: float, memory_factor: float | None = None,
+          delay_cost: float = 0.) -> Instance:
+    """The program on a dev run: classes are domains in the panel's mix, the gate as probed.
+
+    memory_factor None gives the T1 bound, and a factor u gives the prediction mode.
+    """
     check_run(plan)
     counts = plan["questions_per_domain"]
     if not domains or len(set(domains)) != len(domains) or any(d not in counts for d in domains):
@@ -405,35 +472,39 @@ def build(analysis: dict, plan: dict, tiers: tuple[Tier, Tier], domains: Sequenc
     if type(specialist_slots) is not int or specialist_slots < 1:
         raise ValueError(f"invalid specialist slots: {specialist_slots!r}")
     _number(pool_fraction, "pool fraction", TOLERANCE, 1.)
-    _number(memory_factor, "memory factor", TOLERANCE, 1.)
+    bound = memory_factor is None
+    u = 1. if bound else _number(memory_factor, "memory factor", TOLERANCE, 1.)
     _number(delay_cost, "delay cost")
     slots = (tiers[GATE].max_num_seqs, specialist_slots)
-    memory = (memory_factor * tiers[GATE].capacity, memory_factor * pool_fraction * tiers[SPECIALIST].capacity)
+    memory = (u * tiers[GATE].capacity, u * pool_fraction * tiers[SPECIALIST].capacity)
     total = sum(counts[d] for d in domains)
 
-    def visit(j: int, prompt: float, ez: float, ez2: float) -> tuple[float, float]:
-        slot, mem = footprint(tiers[j], tiers[j].rate(slots[j]), prompt, ez, ez2)
+    def visit(j: int, prompt: float, ez: float, ez2: float) -> tuple[float, float, float]:
+        """Slot-time in the slot row, memory-time in the memory row and slot-time in the delay."""
+        slot, mem = footprint(tiers[j], rates[j](slots[j]), prompt, ez, ez2)
         if slot <= 0:
             raise ValueError(f"zero slot-time on the {TIERS[j]}")
-        return slot, mem
+        running = 1. if bound else max(1., min(slots[j], memory[j] * slot / mem))
+        held, mem = footprint(tiers[j], rates[j](running), prompt, ez, ez2)
+        return slot, mem, held
 
     actions = []
     for domain in domains:
-        gate = {}  # Cap -> quality, slot-time and memory-time of a gate visit.
+        gate = {}  # Cap -> quality and the three footprints of a gate visit.
         for j, name in enumerate(TIERS):
             cells = read_cells(analysis, name, domain)
             quality = isotonic([c[1] for c in cells], [c[2] for c in cells])
             for (cap, _, _, prompt, ez, ez2), r in zip(cells, quality):
-                slot, mem = visit(j, prompt, ez, ez2)
-                actions.append(Action(domain, _on(j, cap, None), r - delay_cost * slot, _on(j, slot, 0.), _on(j, mem, 0.)))
+                slot, mem, held = visit(j, prompt, ez, ez2)
+                actions.append(Action(domain, _on(j, cap, None), r - delay_cost * held, _on(j, slot, 0.), _on(j, mem, 0.)))
                 if j == GATE:
-                    gate[cap] = (r, slot, mem)
+                    gate[cap] = (r, slot, mem, held)
         menu = {a.cap for a in actions if a.domain == domain and a.tier == SPECIALIST}
         for gate_cap, cap, pi, gain, prompt, ez, ez2 in read_cascades(analysis, domain) or ():
             if gate_cap not in gate or cap not in menu:
                 raise ValueError(f"cascade caps ({gate_cap}, {cap}) for {domain} are not on the direct menus")
-            r, gate_slot, gate_mem = gate[gate_cap]
-            slot, mem = visit(SPECIALIST, prompt, ez, ez2)
-            actions.append(Action(domain, (gate_cap, cap), r + gain - delay_cost * (gate_slot + pi * slot),
+            r, gate_slot, gate_mem, gate_held = gate[gate_cap]
+            slot, mem, held = visit(SPECIALIST, prompt, ez, ez2)
+            actions.append(Action(domain, (gate_cap, cap), r + gain - delay_cost * (gate_held + pi * held),
                                   (gate_slot, pi * slot), (gate_mem, pi * mem)))
     return Instance(tuple(actions), {d: counts[d] / total for d in domains}, slots, memory)

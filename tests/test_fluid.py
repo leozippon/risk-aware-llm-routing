@@ -102,19 +102,35 @@ def write_run(directory: Path, split="dev", accuracy=(.5, .7, .6), second=3000.,
     probe = {"max_num_seqs": 8, "measured_rates": {"1": 10., "8": 10.}, "gamma_mib_per_token": .125,
              "capacity_mib": 2000., "setup_seconds": .5, "fixed_mib_per_sequence": 0., "block_tokens": 16}
     (directory / "physics.json").write_text(json.dumps({"compatible": True, "tiers": {"gate": probe, "specialist": probe}}))
+    (directory / "capacity.json").write_text(json.dumps(capacity_aggregate(.1, .01)))
     return directory
+
+
+def capacity_aggregate(step: float, slope: float, complete: bool = True) -> dict:
+    """Two cells whose rates follow 1/(step + slope N) exactly; memory binds in the first, at 90% of the pool."""
+    rates = lambda counts: {str(n): {"seconds": 10. * n, "tokens_per_stream_second": 1 / (step + slope * n)}  # noqa: E731
+                            for n in counts}
+    return {"complete": complete, "cells": [
+        {"summary": {"binding": "memory", "mean_kv_fraction": .9, "stream_rate_by_running": rates((1, 2, 3))}},
+        {"summary": {"binding": "slots", "mean_kv_fraction": .5, "stream_rate_by_running": rates((8, 16))}}]}
 
 
 def read(directory: Path):
     return [json.loads((directory / name).read_text()) for name in ("analysis.json", "plan.json", "physics.json")]
 
 
+def build(analysis, plan, physics, specialist=None, **settings):
+    """The program on both test domains, both tiers at the probe's rates unless a specialist rate is given."""
+    tiers = fluid.physics_tiers(physics)
+    rates = (fluid.probe_rate(tiers[GATE]), specialist or fluid.probe_rate(tiers[SPECIALIST]))
+    return fluid.build(analysis, plan, tiers, rates, ["math", "code"], **settings)
+
+
 def test_dev_run_builds_the_program_and_the_script_registers_it(tmp_path):
     run = write_run(tmp_path / "run")
     analysis, plan, physics = read(run)
-    build = lambda analysis, **kw: fluid.build(analysis, plan, fluid.physics_tiers(physics), ["math", "code"],  # noqa: E731
-                                               specialist_slots=8, pool_fraction=.5, **kw)
-    instance = build(analysis)
+    setting = {"specialist_slots": 8, "pool_fraction": .5}
+    instance = build(analysis, plan, physics, **setting)
     assert instance.mix == {"math": .6, "code": .4} and instance.memory == (2000., 1000.)
     gate = [a for a in instance.actions if a.domain == "code" and a.tier == GATE]
     assert [a.value for a in gate] == pytest.approx([.5, .65, .65])  # The dip at cap 2,048 is pooled.
@@ -122,13 +138,16 @@ def test_dev_run_builds_the_program_and_the_script_registers_it(tmp_path):
     assert gate[0].slot + gate[0].memory == pytest.approx((5.5, 0., 87.5, 0.))
     # The referred visit has S = 0.5 + 200/10 = 20.5 and F = 6.25 + (12.5 * 200 + 0.125 * 50000/2)/10 = 568.75,
     # counted with probability 1/2. Its value is the gate's 0.5 plus the gain, less the delay of both visits.
-    cascade, = [a for a in build(analysis, delay_cost=.01).actions if a.domain == "code" and a.caps == (0, 512)]
+    cascade, = [a for a in build(analysis, plan, physics, delay_cost=.01, **setting).actions
+                if a.domain == "code" and a.caps == (0, 512)]
     assert cascade.slot + cascade.memory == pytest.approx((5.5, 10.25, 87.5, 284.375))
     assert cascade.value == pytest.approx(.5 + .2 - .01 * (5.5 + 10.25))
     del analysis["cascades"]  # An analysis from before the cascade fields gives direct service only.
-    assert len(instance.actions) == 2 * (6 + 9) and all(a.tier is not None for a in build(analysis).actions)
+    assert len(instance.actions) == 2 * (6 + 9)
+    assert all(a.tier is not None for a in build(analysis, plan, physics, **setting).actions)
     script = Path(__file__).resolve().parents[1] / "scripts/phase-map.py"
-    command = [sys.executable, str(script), str(run), str(run / "physics.json"), "--setting", "8", "0.5"]
+    command = [sys.executable, str(script), str(run), str(run / "physics.json"), str(run / "capacity.json"),
+               "--setting", "8", "0.5"]
     refused = subprocess.run(command, capture_output=True, text=True)
     assert refused.returncode != 0 and "--provisional" in refused.stderr
     done = subprocess.run(command + ["--provisional"], capture_output=True, text=True, check=True)
@@ -136,6 +155,40 @@ def test_dev_run_builds_the_program_and_the_script_registers_it(tmp_path):
     assert report["provisional"] and report["cascades"] and len(report["settings"][0]["loads"]) == 33
     assert set(report["settings"][0]["loads"][0]["cascade_share"]) == {"math", "code"}
     assert set(report["settings"][0]["balance"]) == {"math", "code"}
+    assert report["mode"] == "prediction" and report["memory_factor"] == report["memory_factor_measured"] == pytest.approx(.9)
+    assert report["specialist_rate_law"] == pytest.approx({"step": .1, "slope": .01})
+    bound = json.loads(subprocess.run(command + ["--provisional", "--bound"], capture_output=True, text=True,
+                                      check=True).stdout)
+    assert bound["mode"] == "bound" and bound["memory_factor"] == 1. and bound["settings"][0]["memory_mib"] == [2000., 1000.]
+
+
+def test_capacity_rate_law_and_memory_factor_are_read_from_the_aggregate():
+    law, u = fluid.capacity_physics(capacity_aggregate(.02, .0003))
+    assert (law.step, law.slope, u) == pytest.approx((.02, .0003, .9))
+    with pytest.raises(ValueError, match="not complete"):
+        fluid.capacity_physics(capacity_aggregate(.02, .0003, complete=False))
+    with pytest.raises(ValueError, match="do not fall"):
+        fluid.capacity_physics(capacity_aggregate(.02, -.0003))
+
+
+@pytest.mark.parametrize("memory_factor, visits", [
+    (.875, 5 * (1 / (.05 + .00625 * 5)) / 300),  # Prediction: memory holds N* = 175/35 = 5 visits at r(5).
+    (None, 8 * 10 / 300),  # T1 bound: slots bind at r(8) = 10, since memory at r(1) would allow more.
+])
+def test_saturated_specialist_completes_running_visits_at_their_rate(tmp_path, memory_factor, visits):
+    # The rate sketch: with no setup a saturated tier runs N* = min(b, u mu / f) visits and completes
+    # N* r(N*) / E[Z] per second. Specialist code at cap 2,048 has E[Z] = 300 and f = 12.5 + 0.125 * 108000/600 = 35,
+    # the pool is 200 MiB and r(N) = 1/(0.05 + 0.00625 N), so r(1) = 17.8, r(5) = 12.3 and r(8) = 10.
+    analysis, plan, physics = read(write_run(tmp_path / "run"))
+    for probe in physics["tiers"].values():
+        probe["setup_seconds"] = 0.
+    instance = build(analysis, plan, physics, fluid.StepLaw(.05, .00625), specialist_slots=8, pool_fraction=.1,
+                     memory_factor=memory_factor, delay_cost=.001)
+    action, = [a for a in instance.actions if a.domain == "code" and a.caps == (None, 2048)]
+    alone = fluid.solve(Instance((action,), {"code": 1.}, instance.slots, instance.memory))
+    assert alone.rates[0] == pytest.approx(visits)
+    single = .05 + .00625 * (5 if memory_factor else 1)  # The delay is charged at r(N*), or at r(1) in the bound.
+    assert action.value == pytest.approx(.65 - .001 * 300 * single)
 
 
 @pytest.mark.parametrize("change", ["heldout", "accuracy", "jensen", "missing", "referral"])
@@ -149,4 +202,4 @@ def test_held_out_or_malformed_runs_are_refused(tmp_path, change):
     if change == "referral":
         analysis["cascades"]["code"]["0"]["P[I]"] = 0.  # A referral gain without referred questions.
     with pytest.raises(ValueError):
-        fluid.build(analysis, plan, fluid.physics_tiers(physics), ["math", "code"], specialist_slots=8, pool_fraction=1.)
+        build(analysis, plan, physics, specialist_slots=8, pool_fraction=1.)
