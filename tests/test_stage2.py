@@ -305,7 +305,30 @@ def test_gate_check_curve_and_moments():
     assert curve["b"] > 0 and curve["b_interval"][0] > 0
     assert analysis.moments([r for r in rows if r["cap"] == 512 and r["tier"] == "gate"])["E[Z^2]"] == 522 ** 2
     report = analysis.report(rows)
-    assert set(report["tiers"]["gate"]) == {"all", *answer.DOMAINS}
+    assert set(report["tiers"]["gate"]) == set(report["cascades"]) == {"all", *answer.DOMAINS}
     for row in rows[: len(rows) // 20 + 1]:
         row["parse_status"] = "unclosed"
     assert not analysis.gate_check(rows)["parse_passed"]
+
+
+def test_cascade_quantities_pair_the_tiers_by_question():
+    # The gate answers q0 and q2 and flags q1 and q3 unresolved. The specialist misses only q1. So P[I] = 1/2,
+    # the cascade misses only q1, and the one useful referral, q3, gains 1/4 per question.
+    def row(tier, cap, i):
+        gate = tier == "gate"
+        return {"id": f"q{i}", "tier": tier, "domain": "code", "cap": cap,
+                "correct": i % 2 == 0 if gate else i != 1, "unresolved": i % 2 == 1 if gate else None,
+                "completion_tokens": cap + 10 + i if gate else 2 * cap + 100 * i, "prompt_tokens": 100 + i,
+                "answer_tokens": 10, "reasoning_truncated": False, "parse_status": "valid"}
+
+    rows = [row(tier, cap, i) for tier in inference.TIERS for cap in inference.CAPS for i in range(4)]
+    result = analysis.cascades(rows, "code")
+    entry = result["512"]
+    assert entry["n"] == 4 and entry["P[I]"] == .5
+    assert entry["gate_moments_given_I"]["1"]["E[Z]"] == 524 and entry["gate_moments_given_I"]["0"]["E[Z]"] == 523
+    pair = entry["specialist"]["2048"]
+    assert pair["accuracy"]["mean"] == .75 and pair["referral_gain"]["mean"] == .25
+    given = pair["moments_given_I"]
+    assert (given["n"], given["E[Z]"], given["E[Z^2]"], given["E[prompt_tokens]"]) == (2, 4296, (4196**2 + 4396**2) / 2, 102)
+    with pytest.raises(ValueError, match="pairing"):
+        analysis.cascades(rows[:-1], "code")

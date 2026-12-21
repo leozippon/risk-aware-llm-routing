@@ -5,12 +5,13 @@
         [--memory-factor U] [--delay-cost C] [--loads RHO ...] [--provisional] > phase-map.json
 
 RUN_DIR holds a Stage 2 run's plan.json and analysis.json, and the run must be on the
-dev split. PHYSICS_JSON is the Stage 1 physics probe, which sets each tier's KV slope,
-pool, setup and decode rate. Each --setting gives the specialist's slots and its pool
-as a fraction of the probed pool. The default settings are those of the Stage 1
-capacity test, and the gate runs as probed. --memory-factor scales both pools. 1 gives
-the T1 upper bound, and the capacity test measured 0.89 to 0.98. Loads are arrivals
-per second per replica. By default they are 33 geometric points from half the smallest
+dev split. Cascade actions are built when analysis.json holds the paired cascade
+fields, and "cascades" in the output says whether it did. PHYSICS_JSON is the Stage 1
+physics probe, which sets each tier's KV slope, pool, setup and decode rate. Each
+--setting gives the specialist's slots and its pool as a fraction of the probed pool.
+The default settings are those of the Stage 1 capacity test, and the gate runs as
+probed. --memory-factor scales both pools. 1 gives the T1 upper bound, and the
+capacity test measured 0.89 to 0.98. Loads are arrivals per second per replica. By default they are 33 geometric points from half the smallest
 rho_1 to twice the largest rho_hat over the settings. A panel that failed its
 registered gate needs --provisional, and the output then says so.
 """
@@ -66,6 +67,7 @@ def main(argv: list[str] | None = None) -> None:
     report = {
         "inputs_sha256": {name: hashlib.sha256(data).hexdigest() for name, data in raw.items()},
         "split": plan["split"], "panel_gate_passed": passed, "provisional": passed is not True,
+        "cascades": "cascades" in analysis,  # An older analysis gives direct service only.
         "scipy": scipy.__version__, "domains": domains, "mix": instances[0].mix,
         "delay_cost": args.delay_cost, "memory_factor": args.memory_factor,
         "tiers": {name: {"gamma_mib_per_token": tier.gamma, "pool_mib": tier.capacity, "setup_seconds": tier.setup,

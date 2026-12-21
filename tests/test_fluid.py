@@ -17,8 +17,15 @@ from triage.fluid import GATE, SPECIALIST, Action, Instance
 # reduced values 0.1 and 0.3 rank cap 512 first per slot and cap 0 first per MiB, so the saturated
 # specialist mixes both caps at rates 0.5 and 0.25, which fill both rows. Against decline cap 0
 # ranks first on both and serves 1 per second on the slot row.
-PINNED = Instance((Action("c", GATE, 0, .3, 1., .5), Action("c", SPECIALIST, 0, .4, 1., 1.),
-                   Action("c", SPECIALIST, 512, .6, 2., 4.)), {"c": 1.}, (1., 1.), (100., 1.5))
+PINNED = Instance((Action("c", (0, None), .3, (1., 0.), (.5, 0.)), Action("c", (None, 0), .4, (0., 1.), (0., 1.)),
+                   Action("c", (None, 512), .6, (0., 2.), (0., 4.))), {"c": 1.}, (1., 1.), (100., 1.5))
+
+
+def t4(cascade_value: float, gate_slots: float) -> Instance:
+    """The formulation's T4 example: gate, direct and cascade worth 1, 3 and the cascade value, with
+    S_g = 1, S_dir = 2, pi S_cas = 0.5, one specialist slot and memory that never binds."""
+    return Instance((Action("c", (0, None), 1., (1., 0.), (1., 0.)), Action("c", (None, 0), 3., (0., 2.), (0., 2.)),
+                     Action("c", (0, 0), cascade_value, (1., .5), (1., .5))), {"c": 1.}, (gate_slots, 1.), (1e9, 1e9))
 
 
 def dual_value(instance, solution, load):
@@ -60,7 +67,23 @@ def test_value_bounds_a_feasible_policy_and_equals_the_dual(load):
     assert solution.value == pytest.approx(dual_value(PINNED, solution, load))
 
 
-def write_run(directory: Path, split="dev", accuracy=(.5, .7, .6), second=3000., passed=False):
+@pytest.mark.parametrize("cascade_value, gate_slots, shares", [
+    (2.5, 100., {.4: 0., 1.: 2 / 3, 2.: 1., 4.: .5}),  # I to III: the share rises to 1 at rho_2 = 2, then falls as 2/rho.
+    (2.5, 1., {1.: 2 / 3, 1.25: .8, 2.: .5}),  # The gate fills at rho_g = 1.25 inside phase II.
+    (1.6, 3., {3.: 2 / 3, 3.25: 1 / 3.25, 3.5: 0., 5.: 0.}),  # (iii) fails: direct service displaces referrals.
+])
+def test_cascade_share_rises_and_falls_as_t4_states(cascade_value, gate_slots, shares):
+    instance = t4(cascade_value, gate_slots)
+    for load, share in shares.items():
+        solution = fluid.solve(instance, load)
+        assert fluid.cascade_rate(instance, solution, "c") / load == pytest.approx(share, abs=1e-9)
+        assert solution.value == pytest.approx(dual_value(instance, solution, load))
+    bounds = fluid.boundaries(instance)
+    assert (bounds.rho_1, bounds.rho_2) == pytest.approx((.5, 2.))
+    assert (bounds.rho_2 <= bounds.rho_g) == (gate_slots >= 2)  # Phase III exists only if y_g >= rho_2 Lambda.
+
+
+def write_run(directory: Path, split="dev", accuracy=(.5, .7, .6), second=3000., passed=False, cascades=True):
     caps = ("0", "512", "2048")
     cell = lambda scale: {  # noqa: E731
         "accuracy": {c: {"n": 20, "mean": a} for c, a in zip(caps, accuracy)},
@@ -69,9 +92,13 @@ def write_run(directory: Path, split="dev", accuracy=(.5, .7, .6), second=3000.,
     directory.mkdir()
     (directory / "plan.json").write_text(json.dumps(
         {"study": "stage2-collect", "split": split, "questions_per_domain": {"math": 30, "code": 20}}))
-    (directory / "analysis.json").write_text(json.dumps(
-        {"gate_check": {"passed": passed},
-         "tiers": {tier: {d: cell(scale) for d in ("math", "code")} for tier, scale in (("gate", 1), ("specialist", 2))}}))
+    analysis = {"gate_check": {"passed": passed},
+                "tiers": {tier: {d: cell(scale) for d in ("math", "code")} for tier, scale in (("gate", 1), ("specialist", 2))}}
+    if cascades:  # Every pair refers half the questions, gains 0.2 and decodes E[Z | I] = 200, E[Z^2 | I] = 50,000.
+        given = {"E[Z]": 200., "E[Z^2]": 50000., "E[prompt_tokens]": 100.}
+        pairs = {c: {"referral_gain": {"mean": .2}, "moments_given_I": given} for c in caps}
+        analysis["cascades"] = {d: {c: {"P[I]": .5, "specialist": pairs} for c in caps} for d in ("math", "code")}
+    (directory / "analysis.json").write_text(json.dumps(analysis))
     probe = {"max_num_seqs": 8, "measured_rates": {"1": 10., "8": 10.}, "gamma_mib_per_token": .125,
              "capacity_mib": 2000., "setup_seconds": .5, "fixed_mib_per_sequence": 0., "block_tokens": 16}
     (directory / "physics.json").write_text(json.dumps({"compatible": True, "tiers": {"gate": probe, "specialist": probe}}))
@@ -85,24 +112,33 @@ def read(directory: Path):
 def test_dev_run_builds_the_program_and_the_script_registers_it(tmp_path):
     run = write_run(tmp_path / "run")
     analysis, plan, physics = read(run)
-    instance = fluid.build(analysis, plan, fluid.physics_tiers(physics), ["math", "code"],
-                           specialist_slots=8, pool_fraction=.5)
+    build = lambda analysis, **kw: fluid.build(analysis, plan, fluid.physics_tiers(physics), ["math", "code"],  # noqa: E731
+                                               specialist_slots=8, pool_fraction=.5, **kw)
+    instance = build(analysis)
     assert instance.mix == {"math": .6, "code": .4} and instance.memory == (2000., 1000.)
     gate = [a for a in instance.actions if a.domain == "code" and a.tier == GATE]
     assert [a.value for a in gate] == pytest.approx([.5, .65, .65])  # The dip at cap 2,048 is pooled.
     # m0 = 12.5 MiB, S = 0.5 + 50/10 and F = 12.5 * 0.5 + (12.5 * 50 + 0.125 * 3000/2)/10.
-    assert (gate[0].slot, gate[0].memory) == pytest.approx((5.5, 87.5))
+    assert gate[0].slot + gate[0].memory == pytest.approx((5.5, 0., 87.5, 0.))
+    # The referred visit has S = 0.5 + 200/10 = 20.5 and F = 6.25 + (12.5 * 200 + 0.125 * 50000/2)/10 = 568.75,
+    # counted with probability 1/2. Its value is the gate's 0.5 plus the gain, less the delay of both visits.
+    cascade, = [a for a in build(analysis, delay_cost=.01).actions if a.domain == "code" and a.caps == (0, 512)]
+    assert cascade.slot + cascade.memory == pytest.approx((5.5, 10.25, 87.5, 284.375))
+    assert cascade.value == pytest.approx(.5 + .2 - .01 * (5.5 + 10.25))
+    del analysis["cascades"]  # An analysis from before the cascade fields gives direct service only.
+    assert len(instance.actions) == 2 * (6 + 9) and all(a.tier is not None for a in build(analysis).actions)
     script = Path(__file__).resolve().parents[1] / "scripts/phase-map.py"
     command = [sys.executable, str(script), str(run), str(run / "physics.json"), "--setting", "8", "0.5"]
     refused = subprocess.run(command, capture_output=True, text=True)
     assert refused.returncode != 0 and "--provisional" in refused.stderr
     done = subprocess.run(command + ["--provisional"], capture_output=True, text=True, check=True)
     report = json.loads(done.stdout)
-    assert report["provisional"] and len(report["settings"][0]["loads"]) == 33
+    assert report["provisional"] and report["cascades"] and len(report["settings"][0]["loads"]) == 33
+    assert set(report["settings"][0]["loads"][0]["cascade_share"]) == {"math", "code"}
     assert set(report["settings"][0]["balance"]) == {"math", "code"}
 
 
-@pytest.mark.parametrize("change", ["heldout", "accuracy", "jensen", "missing"])
+@pytest.mark.parametrize("change", ["heldout", "accuracy", "jensen", "missing", "referral"])
 def test_held_out_or_malformed_runs_are_refused(tmp_path, change):
     run = write_run(tmp_path / "run", split="heldout" if change == "heldout" else "dev",
                     accuracy=(.5, 1.2, .6) if change == "accuracy" else (.5, .7, .6),
@@ -110,5 +146,7 @@ def test_held_out_or_malformed_runs_are_refused(tmp_path, change):
     analysis, plan, physics = read(run)
     if change == "missing":
         del analysis["tiers"]["specialist"]["code"]["moments"]["512"]["E[Z^2]"]
+    if change == "referral":
+        analysis["cascades"]["code"]["0"]["P[I]"] = 0.  # A referral gain without referred questions.
     with pytest.raises(ValueError):
         fluid.build(analysis, plan, fluid.physics_tiers(physics), ["math", "code"], specialist_slots=8, pool_fraction=1.)

@@ -8,6 +8,12 @@ The quality curve of each tier and domain is fitted as a + b log2(1 + cap/512) b
 least squares on the 0/1 outcomes, with standard errors clustered by question. The
 moments E[Z], E[Z^2] and E[Z^3] of the decoded tokens Z of a visit, reasoning end
 and answer included, are those that the formulation's T3 band and T5 margin use.
+
+Both tiers answer the same questions, so pairing their visits by question gives what a
+cascade (gate cap, specialist cap) needs: the share P[I] of gate answers that the
+gate's recorded unresolved flag I marks for referral, the cascade accuracy
+E[(1 - I) Q_g + I Q_s], the referral gain E[I (Q_s - Q_g)], and the moments of both
+visits given I.
 """
 
 from __future__ import annotations
@@ -92,6 +98,43 @@ def moments(rows: list[dict]) -> dict:
             "parse_failure_rate": _failure_rate(rows)}
 
 
+def cascades(rows: list[dict], domain: str | None = None) -> dict:
+    """Joint gate and specialist quantities by gate cap and then specialist cap, paired by question.
+
+    A block of moments given I is None when no question has that value of I.
+    """
+    tables = {}
+    for tier in TIERS:
+        for cap in CAPS:
+            selected = _select(rows, tier, domain, cap)
+            tables[tier, cap] = {row["id"]: row for row in selected}
+            if len(tables[tier, cap]) != len(selected):
+                raise ValueError(f"cascade pairing found a question twice at {tier} cap {cap}")
+    questions = sorted(tables["gate", CAPS[0]])
+    if not questions or any(sorted(table) != questions for table in tables.values()):
+        raise ValueError(f"cascade pairing needs every question on both tiers at every cap (domain {domain or 'all'})")
+    result = {}
+    for gate_cap in CAPS:
+        gate = tables["gate", gate_cap]
+        if any(type(row["unresolved"]) is not bool for row in gate.values()):
+            raise ValueError(f"gate unresolved flags must be boolean at cap {gate_cap}")
+        referred = [q for q in questions if gate[q]["unresolved"]]
+        kept = [q for q in questions if not gate[q]["unresolved"]]
+        given = {"1": moments([gate[q] for q in referred]) if referred else None,
+                 "0": moments([gate[q] for q in kept]) if kept else None}
+        pairs = {}
+        for cap in CAPS:
+            specialist = tables["specialist", cap]
+            final = [float(specialist[q]["correct"] if gate[q]["unresolved"] else gate[q]["correct"]) for q in questions]
+            gain = [float(specialist[q]["correct"]) - float(gate[q]["correct"]) if gate[q]["unresolved"] else 0.
+                    for q in questions]
+            pairs[str(cap)] = {"accuracy": mean_interval(final), "referral_gain": mean_interval(gain),
+                               "moments_given_I": moments([specialist[q] for q in referred]) if referred else None}
+        result[str(gate_cap)] = {"n": len(questions), "P[I]": len(referred) / len(questions),
+                                 "gate_moments_given_I": given, "specialist": pairs}
+    return result
+
+
 def gate_check(rows: list[dict]) -> dict:
     """The registered rule on pooled visits, with its parts by cap and by domain."""
     failures = _failure_rate(rows)
@@ -123,4 +166,5 @@ def report(rows: list[dict]) -> dict:
                 summary[key]["unresolved_rate"] = {str(cap): fmean(float(r["unresolved"]) for r in _select(rows, tier, domain, cap))
                                                    for cap in CAPS}
         by_tier[tier] = summary
-    return {"gate_check": gate_check(rows), "tiers": by_tier}
+    return {"gate_check": gate_check(rows), "tiers": by_tier,
+            "cascades": {domain or "all": cascades(rows, domain) for domain in scopes}}

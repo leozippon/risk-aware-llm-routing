@@ -7,17 +7,23 @@ memory-time
 
     S = t0 + E[Z]/r,    F = m0 t0 + (m0 E[Z] + gamma E[Z^2]/2)/r.
 
-An action is direct service on one tier at one cap, with net value R - c S. Cascades
-are not built: their value E[I(Q_s - Q_g)] and the specialist's moments given the
-gate's unresolved signal are not in analysis.json, and the marginals do not identify
-them. V* is therefore the bound over policies that serve directly.
+An action is direct service on one tier at one cap, or a cascade (l_g, l_s): a gate
+visit at cap l_g and, with probability pi = P[I], a specialist visit at cap l_s whose
+moments and prompt are those given I = 1. Each visit pays its own tier's setup, so the
+referral's cold prefill is charged. The net value is R - c (S_g + S_s), with S_s
+counted with probability pi for a cascade. V* is the bound over both kinds. An
+analysis written before the cascade fields existed gives direct service only, and
+the phase map says so.
 
-Quality R at each cap is the weighted isotonic (nondecreasing) fit of the measured
-accuracy, and the program uses it at the menu caps. Between caps R, S and F are taken
-linear in x = log2(1 + cap/512). A mix of two adjacent caps then reproduces the
-interpolated cap exactly, so the menu program and the band test at the interpolated
-balance cap agree, and band membership does not depend on the coordinate. Only the
-reported balance cap and the elasticities do.
+Quality R of direct service at each cap is the weighted isotonic (nondecreasing) fit
+of the measured accuracy, and the program uses it at the menu caps. A cascade's
+quality is the gate's fitted quality at l_g plus the measured referral gain
+E[I (Q_s - Q_g)], so its referral is worth exactly that gain over gate service, as in
+T4. Between caps R, S and F of direct service are taken linear in
+x = log2(1 + cap/512). A mix of two adjacent caps then reproduces the interpolated cap
+exactly, so the menu program and the band test at the interpolated balance cap agree,
+and band membership does not depend on the coordinate. Only the reported balance cap
+and the elasticities do.
 
 Each tier runs at the physics probe's per-stream rate at its slot count (the last
 measured knot beyond eight), held constant as A2 assumes. Pools are scaled by the
@@ -29,6 +35,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
+from typing import NamedTuple
 
 import numpy as np
 from scipy.optimize import linprog
@@ -45,22 +52,30 @@ RATE_FLOOR = 1e-12  # Requests/s below which a solver rate counts as zero.
 
 @dataclass(frozen=True)
 class Action:
-    """Direct service of one class on one tier at one cap."""
+    """Direct service of one class on one tier at one cap, or a cascade with a cap on each tier."""
 
     domain: str
-    tier: int
-    cap: int
-    value: float  # Net value R - c S.
-    slot: float  # S [s].
-    memory: float  # F [MiB s].
+    caps: tuple[int | None, int | None]  # Gate and specialist caps, None on a tier the action never visits.
+    value: float  # Net value R - c (S_g + S_s).
+    slot: tuple[float, float]  # S_ij by tier [s].
+    memory: tuple[float, float]  # F_ij by tier [MiB s].
+
+    @property
+    def tier(self) -> int | None:
+        """The tier of direct service, None for a cascade."""
+        return GATE if self.caps[SPECIALIST] is None else SPECIALIST if self.caps[GATE] is None else None
+
+    @property
+    def cap(self) -> int | None:
+        return None if self.tier is None else self.caps[self.tier]
 
     def use(self, tier: int, kind: str) -> float:
-        return 0. if tier != self.tier else self.slot if kind == "slots" else self.memory
+        return (self.slot if kind == "slots" else self.memory)[tier]
 
 
 @dataclass(frozen=True)
 class Instance:
-    actions: tuple[Action, ...]  # Ordered by class, tier and cap.
+    actions: tuple[Action, ...]  # By class: gate service by cap, specialist service by cap, then cascades.
     mix: Mapping[str, float]  # Arrival share Lambda_i of each class.
     slots: tuple[float, float]  # b_j.
     memory: tuple[float, float]  # Effective pool u mu_j [MiB].
@@ -125,11 +140,12 @@ def gate_default(instance: Instance) -> dict[str, tuple[int | None, float]]:
 def solve(instance: Instance, load: float | None = None, *, reduced: bool = False) -> Solution:
     """The fluid program at a load, or without demand rows when load is None.
 
-    reduced solves the program of Lemma 3 instead: specialist actions only, each valued
-    above its class's best gate-only value, under the specialist's two rows.
+    reduced solves the program of Lemma 3 instead: the actions that use the specialist,
+    direct service and cascades, each valued above its class's best gate-only value,
+    under the specialist's two rows.
     """
     actions = instance.actions
-    used = [k for k, a in enumerate(actions) if not reduced or a.tier == SPECIALIST]
+    used = [k for k, a in enumerate(actions) if not reduced or a.use(SPECIALIST, "slots") > 0]
     values = [actions[k].value for k in used]
     if reduced:
         default = gate_default(instance)
@@ -172,6 +188,8 @@ def _largest_load(instance: Instance, per_load: Mapping[int, float], fixed: Mapp
             base = math.fsum(rate * instance.actions[k].use(j, kind) for k, rate in fixed.items())
             if slope > 0:
                 limit = min(limit, (instance.capacity(j, kind) - base) / slope)
+            elif base > instance.capacity(j, kind):
+                return -math.inf
     return limit
 
 
@@ -185,9 +203,11 @@ def boundaries(instance: Instance) -> Boundaries:
     plateau = solve(instance, reduced=True)
     rho_2 = max(served(instance, plateau, d) / mix[d] for d in mix)
     defaults = {d: k for d, (k, _) in gate_default(instance).items() if k is not None}
-    # Gate use of the extension at load rho: (rho Lambda_i - specialist rate of i) on i's default action.
+    # Gate use of the extension at load rho: the plateau's cascades plus (rho Lambda_i - rate of i in the
+    # plateau) on i's default action.
+    cascades = {k: rate for k, rate in enumerate(plateau.rates) if rate > 0 and actions[k].tier is None}
     rho_g = _largest_load(instance, {k: mix[d] for d, k in defaults.items()},
-                          {k: -served(instance, plateau, d) for d, k in defaults.items()}, (GATE,))
+                          cascades | {k: -served(instance, plateau, d) for d, k in defaults.items()}, (GATE,))
     saturated = solve(instance)
     rho_hat = max(served(instance, saturated, d) / mix[d] for d in mix)
     return Boundaries(rho_1, rho_2, rho_g, rho_hat, plateau, saturated)
@@ -220,9 +240,19 @@ def equivalent_cap(instance: Instance, solution: Solution, domain: str, tier: in
     return None
 
 
+class Knot(NamedTuple):
+    """Direct specialist service at one menu cap."""
+
+    cap: int
+    value: float
+    slot: float
+    memory: float
+
+
 def balance(instance: Instance, domain: str, alternatives: Mapping[str, float]) -> dict:
     """T3(a) and (b) at the specialist's balance cap for one class, against each alternative value v."""
-    knots = [a for a in instance.actions if a.domain == domain and a.tier == SPECIALIST]
+    knots = [Knot(a.cap, a.value, a.slot[SPECIALIST], a.memory[SPECIALIST])
+             for a in instance.actions if a.domain == domain and a.tier == SPECIALIST]
     q = instance.memory[SPECIALIST] / instance.slots[SPECIALIST]
     f = [a.memory / a.slot for a in knots]
     report = {"memory_per_slot": q, "f_by_cap": {str(a.cap): x for a, x in zip(knots, f)},
@@ -252,17 +282,29 @@ def balance(instance: Instance, domain: str, alternatives: Mapping[str, float]) 
                      "eps_f": eps_f, "k_over_f": eps_f / eps_s, "alternatives": tests}
 
 
+def cascade_rate(instance: Instance, solution: Solution, domain: str) -> float:
+    return math.fsum(r for a, r in zip(instance.actions, solution.rates) if a.domain == domain and a.tier is None)
+
+
 def describe(instance: Instance, solution: Solution) -> dict:
-    actions = [{"domain": a.domain, "tier": TIERS[a.tier], "cap": a.cap, "rate": r}
+    actions = [{"domain": a.domain, "gate_cap": a.caps[GATE], "specialist_cap": a.caps[SPECIALIST], "rate": r}
                for a, r in zip(instance.actions, solution.rates) if r > RATE_FLOOR]
     caps = {d: {TIERS[j]: equivalent_cap(instance, solution, d, j) for j in (GATE, SPECIALIST)
-                if any(x["domain"] == d and x["tier"] == TIERS[j] for x in actions)} for d in instance.mix}
+                if any(a.domain == d and a.tier == j and r > RATE_FLOOR for a, r in zip(instance.actions, solution.rates))}
+            for d in instance.mix}
     return {"value": solution.value, "actions": actions, "equivalent_caps": caps,
             "binding": list(solution.binding), "prices": solution.prices}
 
 
 def _finite(x: float) -> float | None:
     return x if math.isfinite(x) else None
+
+
+def at_load(instance: Instance, load: float, bounds: Boundaries) -> dict:
+    """The optimal plan at one load, with T4's cascade share of each class's arrivals."""
+    solution = solve(instance, load)
+    shares = {d: cascade_rate(instance, solution, d) / (load * share) for d, share in instance.mix.items()}
+    return {"load": load, "phase": phase(load, bounds), "cascade_share": shares, **describe(instance, solution)}
 
 
 def phase_map(instance: Instance, loads: Sequence[float]) -> dict:
@@ -275,8 +317,7 @@ def phase_map(instance: Instance, loads: Sequence[float]) -> dict:
                        "plateau": describe(instance, bounds.plateau),
                        "saturated": describe(instance, bounds.saturated)},
         "balance": {d: balance(instance, d, {"gate": default[d][1], "decline": 0.}) for d in instance.mix},
-        "loads": [{"load": load, "phase": phase(load, bounds), **describe(instance, solve(instance, load))}
-                  for load in loads],
+        "loads": [at_load(instance, load, bounds) for load in loads],
     }
 
 
@@ -309,6 +350,33 @@ def read_cells(analysis: dict, tier: str, domain: str) -> list[tuple[int, float,
     return rows
 
 
+def read_cascades(analysis: dict, domain: str) -> list[tuple[int, int, float, float, float, float, float]] | None:
+    """(gate cap, specialist cap, P[I], referral gain, E[prompt tokens | I], E[Z | I], E[Z^2 | I]) of every
+    cascade whose gate refers some question, or None for an analysis written before the cascade fields."""
+    if "cascades" not in analysis:
+        return None
+    where = f"analysis cascades/{domain}"
+    try:
+        pairs = []
+        for gate_key, entry in analysis["cascades"][domain].items():
+            pi = _number(entry["P[I]"], f"P[I] at gate cap {gate_key}", 0., 1.)
+            for key, pair in entry["specialist"].items():
+                at = f"gate cap {gate_key}, specialist cap {key}"
+                gain = _number(pair["referral_gain"]["mean"], f"referral gain at {at}", -1., 1.)
+                m = pair["moments_given_I"]
+                if pi == 0:  # Nothing is referred, so the cascade is gate service.
+                    if m is not None or gain != 0:
+                        raise ValueError(f"a referral without referred questions at {at}")
+                    continue
+                ez = _number(m["E[Z]"], f"E[Z | I] at {at}")
+                ez2 = _number(m["E[Z^2]"], f"E[Z^2 | I] at {at}", ez * ez * (1 - TOLERANCE))
+                pairs.append((int(gate_key), int(key), pi, gain, _number(m["E[prompt_tokens]"], f"prompt length at {at}"),
+                              ez, ez2))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"malformed {where}: {exc}") from exc
+    return pairs
+
+
 def check_run(plan: dict) -> None:
     """Refuse any input that is not a Stage 2 development run."""
     if not isinstance(plan, dict) or plan.get("study") != "stage2-collect" or plan.get("split") != "dev":
@@ -320,6 +388,11 @@ def physics_tiers(physics: dict) -> tuple[Tier, Tier]:
     if physics.get("compatible") is not True:
         raise ValueError("a compatible measured physics probe is required")
     return Tier.from_probe(physics["tiers"]["gate"]), Tier.from_probe(physics["tiers"]["specialist"])
+
+
+def _on(tier: int, value, empty) -> tuple:
+    """A pair by tier that holds value on one tier and empty on the other."""
+    return (value, empty) if tier == GATE else (empty, value)
 
 
 def build(analysis: dict, plan: dict, tiers: tuple[Tier, Tier], domains: Sequence[str], *,
@@ -337,15 +410,30 @@ def build(analysis: dict, plan: dict, tiers: tuple[Tier, Tier], domains: Sequenc
     slots = (tiers[GATE].max_num_seqs, specialist_slots)
     memory = (memory_factor * tiers[GATE].capacity, memory_factor * pool_fraction * tiers[SPECIALIST].capacity)
     total = sum(counts[d] for d in domains)
+
+    def visit(j: int, prompt: float, ez: float, ez2: float) -> tuple[float, float]:
+        slot, mem = footprint(tiers[j], tiers[j].rate(slots[j]), prompt, ez, ez2)
+        if slot <= 0:
+            raise ValueError(f"zero slot-time on the {TIERS[j]}")
+        return slot, mem
+
     actions = []
     for domain in domains:
+        gate = {}  # Cap -> quality, slot-time and memory-time of a gate visit.
         for j, name in enumerate(TIERS):
             cells = read_cells(analysis, name, domain)
             quality = isotonic([c[1] for c in cells], [c[2] for c in cells])
-            rate = tiers[j].rate(slots[j])
             for (cap, _, _, prompt, ez, ez2), r in zip(cells, quality):
-                slot, mem = footprint(tiers[j], rate, prompt, ez, ez2)
-                if slot <= 0:
-                    raise ValueError(f"zero slot-time for {name}/{domain} at cap {cap}")
-                actions.append(Action(domain, j, cap, r - delay_cost * slot, slot, mem))
+                slot, mem = visit(j, prompt, ez, ez2)
+                actions.append(Action(domain, _on(j, cap, None), r - delay_cost * slot, _on(j, slot, 0.), _on(j, mem, 0.)))
+                if j == GATE:
+                    gate[cap] = (r, slot, mem)
+        menu = {a.cap for a in actions if a.domain == domain and a.tier == SPECIALIST}
+        for gate_cap, cap, pi, gain, prompt, ez, ez2 in read_cascades(analysis, domain) or ():
+            if gate_cap not in gate or cap not in menu:
+                raise ValueError(f"cascade caps ({gate_cap}, {cap}) for {domain} are not on the direct menus")
+            r, gate_slot, gate_mem = gate[gate_cap]
+            slot, mem = visit(SPECIALIST, prompt, ez, ez2)
+            actions.append(Action(domain, (gate_cap, cap), r + gain - delay_cost * (gate_slot + pi * slot),
+                                  (gate_slot, pi * slot), (gate_mem, pi * mem)))
     return Instance(tuple(actions), {d: counts[d] / total for d in domains}, slots, memory)
