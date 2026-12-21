@@ -124,6 +124,23 @@ def _server(dest: Path, tier: str, weights: Path, prompt: inference.Prompt, devi
         _clean_up(children)
 
 
+def usable_cpus(cgroup: Path = Path("/sys/fs/cgroup")) -> int:
+    """The affinity mask capped by the cgroup CPU quota (v2 cpu.max or v1 cfs files).
+
+    A container can list every host CPU while its quota grants a few. Each code grade
+    spends about 8 CPU-seconds compiling the WASI runtime, so one judge per listed CPU
+    stretches every judge past its wall-clock watchdog and per-case limits.
+    """
+    cpus = len(os.sched_getaffinity(0))
+    if (cgroup / "cpu.max").is_file():
+        quota, period = (cgroup / "cpu.max").read_text().split()
+    elif (cgroup / "cpu/cpu.cfs_quota_us").is_file():
+        quota, period = ((cgroup / "cpu" / name).read_text().strip() for name in ("cpu.cfs_quota_us", "cpu.cfs_period_us"))
+    else:
+        return cpus
+    return cpus if quota in ("max", "-1") else max(1, min(cpus, int(quota) // int(period)))
+
+
 def _judge_smoke(judge_dir: Path) -> None:
     cases = [{"input": "17 25\n", "output": "42\n"}]
     if not answer.grade("code", "valid", "print(sum(map(int, input().split())))", {"cases": cases}, judge_dir)["correct"]:
@@ -147,7 +164,8 @@ def _run(args) -> None:
     copied = resume_cells(live._private_dir(args.resume), dest, plan, questions) if args.resume else []
     print(f"stage2-collect: resumed {len(copied)} complete cells", flush=True)
     _judge_smoke(args.judge_dir)
-    cpus = len(os.sched_getaffinity(0))
+    cpus = usable_cpus()
+    print(f"stage2-collect: grading on {cpus} CPUs", flush=True)
 
     # A tier's code is graded on half the CPUs while the next tier decodes; the rest is graded on all of them.
     with live._workers(1, "grade") as background:

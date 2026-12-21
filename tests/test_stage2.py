@@ -105,6 +105,20 @@ def test_judge_failure_stops_grading(tmp_path):
         answer.grade("code", "valid", "print(1)", {"cases": [{"input": "", "output": "1\n"}]}, tmp_path / "missing")
 
 
+def test_grading_fits_the_cpu_quota(tmp_path):
+    # The Zenith failure: a 12 to 14 CPU quota under an affinity mask that lists the host's CPUs.
+    listed = len(os.sched_getaffinity(0))
+    assert collect.usable_cpus(tmp_path) == listed
+    (tmp_path / "cpu").mkdir()
+    (tmp_path / "cpu/cpu.cfs_quota_us").write_text("50000\n")
+    (tmp_path / "cpu/cpu.cfs_period_us").write_text("100000\n")
+    assert collect.usable_cpus(tmp_path) == 1
+    (tmp_path / "cpu.max").write_text("max 100000\n")
+    assert collect.usable_cpus(tmp_path) == listed
+    (tmp_path / "cpu.max").write_text("250000 100000\n")
+    assert collect.usable_cpus(tmp_path) == min(listed, 2)
+
+
 @pytest.mark.skipif(not JUDGE, reason="set ROUTING_STAGE1_JUDGE_TEST_RUNTIME to a provisioned WASI runtime")
 def test_code_is_graded_by_the_sandboxed_tests():
     label = {"cases": [{"input": "17 25\n", "output": "42\n"}, {"input": "3 -8\n", "output": "-5\n"}]}
