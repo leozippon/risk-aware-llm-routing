@@ -21,8 +21,8 @@ if [[ $root == /personal_fast_storage/routing-stage1 ]]; then
     stage1=1
     private_gpfs_dir "$root"
     name=${run#"$root/runs/"}
-    [[ $run == "$root/runs/$name" && $name =~ ^stage1-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{10}$ ]] || die 'invalid Stage 1 run path'
-    [[ $mode == --check-stage1-run || $entry == scripts/stage1-*.sh ]] || die 'expected a Stage 1 workload'
+    [[ $run == "$root/runs/$name" && $name =~ ^stage[12]-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{10}$ ]] || die 'invalid Stage 1 or 2 run path'
+    [[ $mode == --check-stage1-run || $entry == scripts/stage[12]-*.sh ]] || die 'expected a Stage 1 or 2 workload'
     if [[ $mode == --prepare && ! -e $root/runs && ! -L $root/runs ]]; then
         mkdir -p -- "$root/runs"
     fi
@@ -32,8 +32,8 @@ if [[ $root == /personal_fast_storage/routing-stage1 ]]; then
         private_gpfs_dir "$run/checkout"
         private_gpfs_dir "$run/artifacts"
     fi
-elif [[ $mode == --check-stage1-run || $entry == scripts/stage1-*.sh ]]; then
-    die 'Stage 1 requires its dedicated personal GPFS root'
+elif [[ $mode == --check-stage1-run || $entry == scripts/stage[12]-*.sh ]]; then
+    die 'Stages 1 and 2 require their dedicated personal GPFS root'
 fi
 
 case $mode in

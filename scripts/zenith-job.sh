@@ -28,11 +28,12 @@ its argument is the private artifacts directory from a completed collection.
 For a custom workload, ENTRY runs under Bash from the private staged checkout
 and gets these paths:
   ROUTING_GATE_WEIGHTS, ROUTING_SPECIALIST_WEIGHTS, ROUTING_SOURCE_DIR, ROUTING_RUN_DIR
-A scripts/stage1-*.sh entry instead uses /personal_fast_storage/routing-stage1
-(ROUTING_STAGE1_ROOT) with the same code-only upload. It does not require
-staged data or models; pass verified alternate model paths via ARGS.
-Stage 1 uses one GPU except scripts/stage1-live.sh, which uses two. It deploys
-only the committed HEAD, which must match origin/main; commit and push first.
+A scripts/stage1-*.sh or scripts/stage2-*.sh entry instead uses
+/personal_fast_storage/routing-stage1 (ROUTING_STAGE1_ROOT) with the same
+code-only upload. It does not require staged data or models; pass verified
+alternate model paths via ARGS. Stages 1 and 2 use one GPU except
+scripts/stage1-live.sh, which uses two. They deploy only the committed HEAD,
+which must match origin/main; commit and push first.
 Write all output below ROUTING_RUN_DIR; stdout/stderr are saved there. Do not
 include credentials in ARGS, source or logs. Dry run does not contact Zenith
 or create local/remote state.
@@ -99,6 +100,7 @@ case $mode in
                 $entry != scripts/zenith-job.sh ]] || die 'entry must be a scripts/ENTRY.sh path'
             case $entry in
                 scripts/stage1-*.sh) stage_name=stage1 ;;
+                scripts/stage2-*.sh) stage_name=stage2 ;;
                 *) [[ -f $repo/$entry && ! -L $repo/$entry && -r $repo/$entry ]] ||
                     die 'entry must be a readable regular script in this checkout' ;;
             esac
@@ -113,17 +115,17 @@ case $mode in
     resume|fetch)
         (( ! dry_run )) || die '--dry-run is only supported with start'
         if [[ $mode == resume && ${1:-} == --retry-submit ]]; then retry_submit=1; shift; fi
-        [[ $# == 1 && $1 =~ ^(stage[01])-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{10}$ ]] || die 'expected a Stage 0 or Stage 1 RUN_ID'
+        [[ $# == 1 && $1 =~ ^(stage[012])-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{10}$ ]] || die 'expected a Stage 0, 1 or 2 RUN_ID'
         run_id=$1 stage_name=${BASH_REMATCH[1]}
         ;;
     *) usage >&2; exit 2 ;;
 esac
 remote_root=/personal_fast_storage/routing-stage0-20261209
-if [[ $stage_name == stage1 ]]; then remote_root=/personal_fast_storage/routing-stage1; fi
+if [[ $stage_name == stage[12] ]]; then remote_root=/personal_fast_storage/routing-stage1; fi
 offering_name=A100-80GB-$gpus
 if (( dry_run )); then
     printf 'Dry run: stage src/, scripts/ and pyproject.toml under %s/runs/<%s-ID>/checkout\n' "$remote_root" "$stage_name"
-    if [[ $stage_name == stage1 ]]; then printf 'Source: archive of HEAD matching origin/main (checked on start).\n'; fi
+    if [[ $stage_name == stage[12] ]]; then printf 'Source: archive of HEAD matching origin/main (checked on start).\n'; fi
     printf 'Preflight and submit %s (%s GPU(s), %s, zone %s, one replica), then wait and copy private artifacts.\n' \
         "$offering_name" "$gpus" "$class" "$zone"
     printf 'Image: %s. Workload: %s (%s arguments, %ss runtime limit). No requests sent.\n' \
@@ -181,22 +183,22 @@ dev_entry() {
 stage() {
     local offering image entrypoint source_root=$repo revision upstream
     local -a provenance=()
-    if [[ $stage_name == stage1 ]]; then
+    if [[ $stage_name == stage[12] ]]; then
         revision=$(git --no-replace-objects -C "$repo" rev-parse --verify HEAD) &&
             upstream=$(git --no-replace-objects -C "$repo" rev-parse --verify refs/remotes/origin/main) &&
-            [[ $revision == "$upstream" ]] || die 'Stage 1 requires HEAD to match origin/main; commit and push first'
+            [[ $revision == "$upstream" ]] || die "Stage ${stage_name#stage} requires HEAD to match origin/main; commit and push first"
         [[ $(git --no-replace-objects -C "$repo" cat-file -t "$revision:$entry" 2>/dev/null) == blob ]] ||
-            die "Stage 1 entry $entry is not in $revision; commit and push it first"
+            die "Stage ${stage_name#stage} entry $entry is not in $revision; commit and push it first"
         snapshot=$(mktemp -d -- "$state/snapshot.XXXXXXXXXX")
         git --no-replace-objects -C "$repo" archive --format=tar "$revision" src scripts pyproject.toml |
             tar -xf - -C "$snapshot" || die "failed to archive committed source $revision"
         source_root=$snapshot
         [[ -f $source_root/$entry && ! -L $source_root/$entry && -r $source_root/$entry ]] ||
-            die "Stage 1 entry $entry must be a regular script included in the commit archive"
+            die "Stage ${stage_name#stage} entry $entry must be a regular script included in the commit archive"
         # Do not launch with a committed wrapper predating the provenance contract.
         [[ -f $source_root/scripts/zenith-entry.sh && ! -L $source_root/scripts/zenith-entry.sh ]] &&
             grep -qF 'checkout/SOURCE_REVISION' "$source_root/scripts/zenith-entry.sh" ||
-            die 'Stage 1 requires the provenance-aware zenith-entry.sh to be committed and pushed first'
+            die "Stage ${stage_name#stage} requires the provenance-aware zenith-entry.sh to be committed and pushed first"
         printf '%s\n' "$revision" >"$state/SOURCE_REVISION"
         install -m 600 -- "$state/SOURCE_REVISION" "$source_root/SOURCE_REVISION"
         provenance=("$source_root/SOURCE_REVISION")
@@ -298,16 +300,16 @@ resolve_job() {
 }
 
 fetch() {
-    if [[ $stage_name == stage1 ]]; then
+    if [[ $stage_name == stage[12] ]]; then
         if [[ -f $state/SOURCE_REVISION ]]; then
             local revision
             IFS= read -r revision <"$state/SOURCE_REVISION" && [[ $revision =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
-                die 'invalid saved Stage 1 source revision'
+                die 'invalid saved source revision'
             git --no-replace-objects -C "$repo" show "$revision:scripts/zenith-entry.sh" |
-                dev_entry --check-stage1-run >>"$state/fetch.log" 2>&1 || die 'Stage 1 GPFS run validation failed; see fetch.log'
+                dev_entry --check-stage1-run >>"$state/fetch.log" 2>&1 || die 'GPFS run validation failed; see fetch.log'
         else
             dev_entry --check-stage1-run <"$repo/scripts/zenith-entry.sh" >>"$state/fetch.log" 2>&1 ||
-                die 'Stage 1 GPFS run validation failed; see fetch.log'
+                die 'GPFS run validation failed; see fetch.log'
         fi
     fi
     mkdir -p -- "$state/artifacts"

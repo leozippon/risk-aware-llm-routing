@@ -180,6 +180,8 @@ def physics_tier(report: dict, model: dict, tier: str) -> dict:
 class QwenPrompt:
     """Render official local templates and validate the exact token boundaries."""
 
+    instructions = INSTRUCTIONS  # System message by domain; Stage 2 substitutes its own.
+
     def __init__(self, tokenizer, family: str):
         self.tokenizer, self.family = tokenizer, family
         self.begin, self.end = self.single_token(START), self.single_token(END)
@@ -214,7 +216,7 @@ class QwenPrompt:
         if not question.strip() or any(marker in question for marker in self.forbidden):
             raise ValueError("empty question or Qwen control text in question")
         prompt = self.tokenizer.apply_chat_template(
-            [{"role": "system", "content": INSTRUCTIONS[domain]}, {"role": "user", "content": question}],
+            [{"role": "system", "content": self.instructions[domain]}, {"role": "user", "content": question}],
             tokenize=False, add_generation_prompt=True, enable_thinking=thinking,
         )
         if thinking:
