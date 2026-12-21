@@ -6,8 +6,11 @@ resident sequences, including prefills. A decoder gets its next page before
 working on its first token in that page. On a growth conflict the newest
 resident is evicted, even if it is the stream asking for memory. Admissions
 then wait for a tier completion, so the oldest resident can make progress.
-A resumed stream pays cold setup and decodes its retained prefix to rebuild KV;
-only unfinished fractional token work is discarded. No prefix KV crosses tiers.
+A resumed stream is readmitted with KV for its prompt and retained output and
+pays cold setup, as vLLM rebuilds that prefix by prefill. The per-token prefill
+cost of the retained output is omitted because the probe measures no prefill
+rate. Only unfinished fractional token work is discarded. No prefix KV crosses
+tiers.
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -139,7 +142,6 @@ class _Pool:
     preemptions: int = 0
     resumptions: int = 0
     recomputed_tokens: int = 0
-    recompute_decode_seconds: float = 0.0
     recompute_prefill_seconds: float = 0.0
     cold_prefills: int = 0
     prefill_seconds: float = 0.0
@@ -161,7 +163,7 @@ class _Pool:
         return len(self.active), len(self.waiting), min(self.used / self.tier.capacity, 1.0)
 
     def visits(self) -> tuple[OpenVisit, ...]:
-        return (*(OpenVisit(v.request.index, True, max(v.retained, floor(v.decoded)), floor(v.decoded))
+        return (*(OpenVisit(v.request.index, True, floor(v.decoded), floor(v.decoded))
                   for v in self.active.values()),
                 *(OpenVisit(v.request.index, False, v.retained, 0) for _, v in self.waiting))
 
@@ -199,13 +201,15 @@ class _Pool:
             self.kv_blocked = True
             return False
         heappop(self.waiting)
+        # A resumed visit's memory already covers its retained output (see grow).
         visit.setup_left = self.tier.setup
-        visit.decoded = 0.0
-        visit.page_end = (-visit.prompt) % self.tier.block_tokens
+        visit.decoded = visit.retained
+        visit.page_end = visit.retained + (-visit.prompt - visit.retained) % self.tier.block_tokens
         self.active[ticket] = visit
         self._refresh_memory()
         if visit.evicted:
             self.resumptions += 1
+            self.recomputed_tokens += visit.retained
         else:
             self.cold_prefills += 1
         return True
@@ -231,8 +235,8 @@ class _Pool:
                 self.preemptions += 1
                 self.hold_admissions = True
                 victim.evicted = True
-                victim.retained = max(victim.retained, floor(victim.decoded))
-                victim.memory = self._reserve(victim, 0)
+                victim.retained = floor(victim.decoded)
+                victim.memory = self._reserve(victim, victim.retained)
                 heappush(self.waiting, (victim_ticket, victim))
                 self._refresh_memory()
                 if victim_ticket == ticket:
@@ -259,12 +263,7 @@ class _Pool:
                 visit.setup_left = max(0.0, visit.setup_left - dt)
             else:
                 left = visit.target - visit.decoded
-                decoded = visit.target if dt >= left / rate else min(visit.target, visit.decoded + dt * rate)
-                if visit.decoded < visit.retained:
-                    old, new = visit.decoded, min(decoded, visit.retained)
-                    self.recomputed_tokens += floor(new) - floor(old)
-                    self.recompute_decode_seconds += (new - old) / rate
-                visit.decoded = decoded
+                visit.decoded = visit.target if dt >= left / rate else min(visit.target, visit.decoded + dt * rate)
 
     def report(self, elapsed: float) -> dict:
         return {
@@ -276,7 +275,6 @@ class _Pool:
             "preemptions": self.preemptions,
             "resumptions": self.resumptions,
             "recomputed_tokens": self.recomputed_tokens,
-            "recompute_decode_seconds": self.recompute_decode_seconds,
             "recompute_prefill_seconds": self.recompute_prefill_seconds,
         }
 
@@ -307,7 +305,8 @@ def run(
 
     Resolve both tiers' completions (and enqueue cold referrals) before page
     growth, admissions, and external arrivals at the same time. Admission is
-    FCFS per tier, uses only prompt memory, and obeys the sequence limit.
+    FCFS per tier, reserves prompt memory plus any retained output, and obeys
+    the sequence limit.
     A selected cap identifies a recorded potential outcome; it is never a
     reservation or a replacement for its observed generated length. Correctness
     and gate referral signals are used only at the end of the relevant visit.

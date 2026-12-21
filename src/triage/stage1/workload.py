@@ -51,8 +51,9 @@ def remaining_work(visit, tier, generated, decoded):
     Length follows the symmetric two-point law with the calibration mean and
     variance, mean - sd or mean + sd. The estimate is therefore the mean until
     output passes mean - sd, then mean + sd, and no further tokens beyond that.
-    ``generated`` informs the length. Only ``decoded`` tokens need not be decoded
-    again, so an evicted visit owes its setup and whole prefix.
+    ``generated`` informs the length and is never decoded again. A visit owes
+    setup until it has decoded output, so an evicted visit owes setup while
+    holding KV for its prompt and generated prefix, as the replay rebuilds it.
     """
     rate = tier.rate(tier.max_num_seqs)
     length, square = visit.z / visit.prob, visit.z2 / visit.prob
@@ -60,11 +61,12 @@ def remaining_work(visit, tier, generated, decoded):
     if generated > max(0., length - spread):
         length = max(length + spread, generated)
         square = length**2
-    left = length - decoded
+    left = length - generated
     setup = 0. if decoded else tier.setup
     prompt = visit.m0z / visit.z if visit.z else 0.
     return (setup + left / rate,
-            visit.m0 / visit.prob * setup + (prompt * left + .5 * tier.gamma * (square - decoded**2)) / rate)
+            (visit.m0 / visit.prob + tier.gamma * generated) * setup
+            + (prompt * left + .5 * tier.gamma * (square - generated**2)) / rate)
 
 
 class Dispatcher:

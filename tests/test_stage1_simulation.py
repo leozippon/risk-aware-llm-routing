@@ -86,19 +86,21 @@ def test_simultaneous_release_referral_and_arrival_share_the_specialist_queue():
     assert p["tiers"]["specialist"]["cold_prefills"] == 0
 
 
-def test_page_growth_evicts_then_recomputes_the_retained_prefix():
-    t = tier(capacity=12, block=4, setup=1)
+def test_page_growth_evicts_then_rebuilds_the_retained_prefix_during_setup():
+    t = tier(capacity=12, block=2, setup=1)
     model = RecordedPolicy((t, t))
     results, pressure = replay([(0, row(key, g=7)) for key in ("old", "recent")], model, "test")
-    assert [r["completed"] for r in results] == [6, 10.5]
+    # "recent" is evicted at 6 s holding 5 tokens, resumes when "old" ends at 7 s,
+    # rebuilds 3 pages in 1 s of setup and decodes only its last 2 tokens.
+    assert [r["completed"] for r in results] == [7, 9]
     p = pressure["tiers"]["gate"]
     assert p["preemptions"] == p["resumptions"] == 1
     assert p["cold_prefills"] == 2
     assert p["prefill_seconds"] == 3
     assert p["recompute_prefill_seconds"] == 1
-    assert p["recomputed_tokens"] == 3
-    assert p["recompute_decode_seconds"] == pytest.approx(1.5)
-    assert p["queued_seconds"] == pytest.approx(2)
+    assert p["recomputed_tokens"] == 5
+    assert p["queued_seconds"] == pytest.approx(1)
+    assert p["kv_mib_seconds"] == pytest.approx(4 + 4 + 16 + 24 + 8 + 6 + 8)
     assert p["max_kv_fraction"] <= 1
 
 
@@ -168,8 +170,9 @@ def test_generated_footprint_ablation_leaves_the_physical_pool_unchanged():
     assert physical["tiers"]["specialist"]["capacity_mib"] == 12
 
 
-def test_registered_policies_replay_exactly_as_before_the_dispatch_interface():
-    """The digest was computed with the Stage 1 code at 6cd537d, before run() existed."""
+def test_registered_policy_replays_match_the_pinned_digest():
+    """First pinned at 6cd537d, before run() existed. Re-pinned when resumes moved
+    from decode-rate to setup-time rebuild; only traces with evictions changed."""
     probe = {**physics()["tiers"]["gate"], "capacity_mib": 32.0, "setup_seconds": 0.5, "max_num_seqs": 3,
              "measured_rates": {"1": 2.0, "2": 1.5, "3": 1.0}}
     hardware = {"compatible": True, "tiers": {"gate": {**probe, "measured_rates": {"1": 4.0, "3": 3.0}},
@@ -190,7 +193,7 @@ def test_registered_policies_replay_exactly_as_before_the_dispatch_interface():
     replays = [replay(events, model, policy) for policy in POLICIES]
     assert sum(p["tiers"]["specialist"]["preemptions"] for _, p in replays) > 0
     digest = sha256(json.dumps(replays, sort_keys=True).encode()).hexdigest()
-    assert digest == "03db48348a6e7c51725a0c54d82de77a428440b3b775a0536ba1ba2117ff2627"
+    assert digest == "773cba3fdcc043710ddbb70f1662296aac0435ebe7d5d0b78e0e9fe222b03aa9"
 
 
 def test_seed_pairs_preserve_marks_gaps_and_actual_arrivals():

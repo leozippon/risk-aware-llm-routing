@@ -49,14 +49,14 @@ def test_binding_resource_switches_at_the_predicted_length_ratio():
     assert flat == pytest.approx(m0 * 1000 / 10)
 
 
-def test_remaining_work_follows_the_two_point_length_law_and_recomputes_evictions():
+def test_remaining_work_follows_the_two_point_length_law_and_rebuilds_evictions_in_setup():
     v = visit(100, z2=100**2 + 20**2, prob=0.5)
     assert remaining_work(v, EXPERT, 0, 0) == pytest.approx([w / 0.5 for w in expected_work(v, EXPERT)])
     for generated, total in ((80, 100), (81, 120), (119, 120), (150, 150)):
         assert remaining_work(v, EXPERT, generated, generated)[0] == pytest.approx((total - generated) / 10)
     slots, memory = remaining_work(v, EXPERT, 90, 0)
-    assert slots == pytest.approx(1 + 120 / 10)
-    assert memory == pytest.approx(2 * 1 + (2 * 120 + 0.05 * 120**2) / 10)
+    assert slots == pytest.approx(1 + 30 / 10)
+    assert memory == pytest.approx((2 + 0.1 * 90) * 1 + (2 * 30 + 0.05 * (120**2 - 90**2)) / 10)
 
 
 def test_wait_counts_fcfs_work_and_unresolved_referrals_only_ahead_of_referrals():
