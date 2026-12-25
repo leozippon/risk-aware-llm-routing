@@ -265,7 +265,9 @@ def _run_live_open_loop_t5(
     }
 
     q_objs = [
-        benchmark.Question(id=str(q["id"]), domain=str(q["domain"]), question=str(q["question"]))
+        q
+        if isinstance(q, benchmark.Question)
+        else benchmark.Question(id=str(q["id"]), domain=str(q["domain"]), question=str(q["question"]))
         for q in questions
     ]
     results = []

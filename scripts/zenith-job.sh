@@ -41,7 +41,7 @@ Notes:
   - Enforces zone-5 (volcengine) dev instance verification before any `compute zenith dev` call, preventing accidental
     connections to zone-10 Baidu instances.
   - Runs preflight admission BEFORE staging files to GPFS so refused submissions create zero orphan directories.
-  - Explicitly sets mount_personal=true and mount_public=false (never writes to /public_fast_storage).
+  - Omits project_id and mount_personal/mount_public on /jobs (Zenith configures default personal mounts; never writes to /public_fast_storage).
   - Retries transient admission (standard_work_pending, evaluate_candidate_routes) and 502/503 submission errors.
   - Backs off operation polling to 30-60s while QUEUED and auto-fetches partial artifacts if preempted (STOPPED).
 EOF
@@ -456,8 +456,6 @@ prepare_and_stage() {
             resource_zone: $zone,
             execution_class: $class,
             replicas: 1,
-            mount_personal: true,
-            mount_public: false,
             envs: {
                 HF_HUB_OFFLINE: "1",
                 TRANSFORMERS_OFFLINE: "1",

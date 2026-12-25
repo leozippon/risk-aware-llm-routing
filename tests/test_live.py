@@ -488,3 +488,119 @@ def test_cli_entrypoints_end_to_end_on_synthetic_artifacts(tmp_path: Path) -> No
     )
     v3_data = json.loads(v3_out.read_text(encoding="utf-8"))
     assert len(v3_data["cells"]) == 2 and v3_md.is_file()
+
+    # Out-of-sample split support (--train-panel-run / --train-split)
+    import hashlib
+
+    heldout_dir = panel_dir / "heldout"
+    heldout_dir.mkdir(exist_ok=True)
+    q_bytes = (panel_dir / "dev" / "questions.jsonl").read_bytes()
+    l_bytes = (panel_dir / "dev" / "labels.json").read_bytes()
+    (heldout_dir / "questions.jsonl").write_bytes(q_bytes)
+    (heldout_dir / "labels.json").write_bytes(l_bytes)
+    manifest_p = panel_dir / "manifest.json"
+    mdata = json.loads(manifest_p.read_text(encoding="utf-8"))
+    mdata["files"]["heldout/questions.jsonl"] = {"bytes": len(q_bytes), "sha256": hashlib.sha256(q_bytes).hexdigest()}
+    mdata["files"]["heldout/labels.json"] = {"bytes": len(l_bytes), "sha256": hashlib.sha256(l_bytes).hexdigest()}
+    mdata["splits"]["heldout"] = mdata["splits"]["dev"]
+    manifest_p.write_text(json.dumps(mdata), encoding="utf-8")
+    v3_oos_out = tmp_path / "v3_oos.json"
+    load_script("run-routing.py").main(
+        [
+            "--mode",
+            "sim",
+            "--train-panel-run",
+            str(panel_run),
+            "--train-split",
+            "dev",
+            "--panel-run",
+            str(panel_run),
+            "--split",
+            "heldout",
+            "--panel-dir",
+            str(panel_dir),
+            "--physics",
+            str(physics_path),
+            "--loads",
+            "0.2",
+            "--requests",
+            "20",
+            "--policies",
+            "primal-dual",
+            "two-price",
+            "--out",
+            str(v3_oos_out),
+        ]
+    )
+    v3_oos = json.loads(v3_oos_out.read_text(encoding="utf-8"))
+    assert v3_oos["train_split"] == "dev" and v3_oos["split"] == "heldout" and len(v3_oos["cells"]) == 1
+
+
+def test_verify_capacity_live_accepts_question_dataclasses_and_zenith_job_omits_mount_flags(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import importlib.util
+
+    root = Path(__file__).resolve().parent.parent
+    # Zenith /jobs API v4.26.1 rejects mount_personal/mount_public fields in job request.json
+    zj_text = (root / "scripts" / "zenith-job.sh").read_text(encoding="utf-8")
+    assert "mount_personal:" not in zj_text and "mount_public:" not in zj_text
+
+    spec = importlib.util.spec_from_file_location("verify_capacity_script", root / "scripts" / "verify-capacity.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    @contextmanager
+    def fake_managed_servers(specs, **kwargs):
+        yield (object(),), (lambda: None)
+
+    async def fake_run_open_loop_policy(events, pol, clients, ports, **kwargs):
+        return {
+            "metrics": [
+                {"t": 0.0, "state": ((0, 0, 0.0), (0, 0, 0.0))},
+                {"t": 10.0, "state": ((0, 0, 0.0), (1, 0, 0.1))},
+                {"t": 20.0, "state": ((0, 0, 0.0), (0, 0, 0.0))},
+            ],
+            "requests": [
+                {
+                    "arrival": float(at),
+                    "status": "completed",
+                    "hops": [{"prompt_tokens": 32, "completion_tokens": 16, "seconds": 0.4}],
+                }
+                for at, _ in events
+            ],
+        }
+
+    monkeypatch.setattr(mod.serving, "managed_servers", fake_managed_servers)
+    monkeypatch.setattr(mod.live, "run_open_loop_policy", fake_run_open_loop_policy)
+    monkeypatch.setattr(
+        mod.live,
+        "run_v1_occupancy_variance",
+        lambda *a, **kw: {
+            "window_seconds": 20.0,
+            "predicted_t5": {"mean_kv_mib": 10.0, "var_kv_mib2": 100.0},
+            "predicted_mean_length_only": {"var_kv_mib2": 50.0},
+            "empirical": {"mean_kv_mib": 10.0, "var_kv_mib2": 100.0},
+            "relative_error": {"mean_kv": 0.0, "var_kv": 0.0},
+            "closer_than_mean_only": True,
+            "verdict": "supported",
+        },
+    )
+
+    q_dataclasses = [Question(id="math:1", domain="math", question="What is 2+2?")]
+    spec_phys = TierPhysics("specialist", 0.140625, 2601.0, 0.02, 5000.0, 0.0, 16, 16, StepLaw(0.02, 0.0002))
+    out = mod._run_live_open_loop_t5(
+        questions=q_dataclasses,
+        target_phys=spec_phys,
+        tier_name="specialist",
+        weights=tmp_path,
+        port=8002,
+        caps=[0],
+        loads=[0.5],
+        count=3,
+        seed=1,
+        timeout=60.0,
+        out_dir=tmp_path,
+    )
+    assert len(out) == 1 and out[0]["verdict"] == "supported"
+

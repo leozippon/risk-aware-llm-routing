@@ -348,7 +348,8 @@ def _render_markdown(report: dict) -> str:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--mode", choices=("sim", "live"), default="sim")
-    parser.add_argument("--panel-run", type=Path, required=True, help="graded panel directory (dev or heldout)")
+    parser.add_argument("--panel-run", type=Path, required=True, help="evaluation graded panel directory (dev or heldout)")
+    parser.add_argument("--train-panel-run", type=Path, default=None, help="optional calibration graded panel directory for out-of-sample fitting (defaults to --panel-run)")
     parser.add_argument(
         "--panel-dir",
         type=Path,
@@ -361,7 +362,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--physics", type=Path, required=True, help="physics.json from probe-physics.py")
     parser.add_argument("--capacity", type=Path, default=None, help="optional capacity aggregate.json")
-    parser.add_argument("--split", choices=benchmark.SPLITS, default="dev")
+    parser.add_argument("--split", choices=benchmark.SPLITS, default="dev", help="evaluation split")
+    parser.add_argument("--train-split", choices=benchmark.SPLITS, default=None, help="calibration split (defaults to --split)")
     parser.add_argument("--partition", choices=benchmark.PARTITION_SCHEMES, default="geometry")
     parser.add_argument("--gate-max-cap", default="0", help="fast-gate cap (default: 0) or 'none' for unrestricted")
     parser.add_argument("--gate-slots", type=int, default=None)
@@ -400,11 +402,17 @@ def main(argv: list[str] | None = None) -> None:
         signal.signal(sig, lambda s, _: (_ for _ in ()).throw(SystemExit(128 + s)))
 
     gate_max_cap = None if args.gate_max_cap.lower() in ("none", "unrestricted", "all") else int(args.gate_max_cap)
-    rows, qmap, labels = _load_rows_and_questions(
-        args.panel_run.expanduser().resolve(),
-        args.panel_dir.expanduser().resolve(),
-        args.split,
-    )
+    panel_dir = args.panel_dir.expanduser().resolve()
+    eval_panel_run = args.panel_run.expanduser().resolve()
+    train_panel_run = args.train_panel_run.expanduser().resolve() if args.train_panel_run is not None else eval_panel_run
+    train_split = args.train_split or args.split
+
+    rows, qmap, labels = _load_rows_and_questions(eval_panel_run, panel_dir, args.split)
+    if train_panel_run == eval_panel_run and train_split == args.split:
+        train_rows, train_qmap = rows, qmap
+    else:
+        train_rows, train_qmap, _ = _load_rows_and_questions(train_panel_run, panel_dir, train_split)
+
     probe = json.loads(args.physics.expanduser().resolve().read_text(encoding="utf-8"))
     cap_agg = json.loads(args.capacity.expanduser().resolve().read_text(encoding="utf-8")) if args.capacity else None
 
@@ -416,19 +424,30 @@ def main(argv: list[str] | None = None) -> None:
         gate_pool_fraction=args.gate_pool_fraction,
         specialist_pool_fraction=args.pool_fraction,
     )
-    part_spec = benchmark.fit_partition(args.partition, rows)
+    part_spec = benchmark.fit_partition(args.partition, train_rows)
     paired_rows = analysis.pair_panel_rows(rows, questions=qmap, partition=part_spec)
     taus = tuple(args.referral_thresholds)
 
-    summary = analysis.summarize_panel(
-        rows,
-        questions=qmap,
+    train_summary = analysis.summarize_panel(
+        train_rows,
+        questions=train_qmap,
         partition=part_spec,
         tiers=tiers,
         referral_thresholds=taus,
     )
+    eval_summary = (
+        train_summary
+        if (train_panel_run == eval_panel_run and train_split == args.split)
+        else analysis.summarize_panel(
+            rows,
+            questions=qmap,
+            partition=part_spec,
+            tiers=tiers,
+            referral_thresholds=taus,
+        )
+    )
     inst = fluid.build_instance(
-        summary,
+        train_summary,
         tiers,
         gate_max_cap=gate_max_cap,
         referral_thresholds=taus,
@@ -438,7 +457,7 @@ def main(argv: list[str] | None = None) -> None:
         serial_prefill_stall=not args.no_prefill_stall,
     )
     bound_inst = fluid.build_instance(
-        summary,
+        eval_summary,
         tiers,
         gate_max_cap=gate_max_cap,
         referral_thresholds=taus,
@@ -678,6 +697,7 @@ def main(argv: list[str] | None = None) -> None:
     report = {
         "study": "v3-routing-benchmark",
         "mode": args.mode,
+        "train_split": train_split,
         "split": args.split,
         "partition": args.partition,
         "gate_max_cap": gate_max_cap,
