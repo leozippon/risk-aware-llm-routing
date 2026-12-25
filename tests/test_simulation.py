@@ -1,181 +1,184 @@
-from copy import deepcopy
-import hashlib
-import json
-from pathlib import Path
-from statistics import mean, stdev
+"""Unit and integration tests for triage.simulation: KV paging, prefill stall, bursts, and sqrt(n) scaling."""
+
+from __future__ import annotations
+
 import math
-import subprocess
-import sys
 
 import pytest
 
-from triage.control import CAPS, GATE_CAP, POLICIES
-from triage.simulation import KVCapacityError, poisson_events, replay
+from triage.analysis import pair_panel_rows, summarize_panel
+from triage.fluid import build_instance, solve
+from triage.physics import StepLaw, TierPhysics
+from triage.policy import (
+    AlwaysSpecialistPolicy,
+    ClusterSnapshot,
+    Decision,
+    PrimalDualPolicy,
+    StaticCascadePolicy,
+    TwoPriceIndexPolicy,
+)
+from triage.simulation import (
+    KVCapacityError,
+    batch_means_ci,
+    nonstationary_events,
+    poisson_events,
+    simulate_cluster,
+    summarize_simulation,
+)
 
 
-def _record(id_, *, question=None, split="test", gate=1.0, specialist=1.0, unresolved=False):
-    return {
-        "id": id_, "split": split, "question": question or id_, "gold": "4",
-        "gate": {"tokens": 9, "prompt_tokens": 50, "seconds": gate,
-                 "correct": not unresolved, "unresolved": unresolved},
-        "specialist": {
-            str(cap): {"tokens": 31, "prompt_tokens": 60, "seconds": specialist, "correct": True}
-            for cap in CAPS
-        },
+def _sim_tiers(spec_pool_mib: float = 1800.0) -> tuple[TierPhysics, TierPhysics]:
+    gate = TierPhysics("gate", 0.10, 1200.0, 0.01, 15_000.0, 0.0, 16, 4, StepLaw(0.010, 0.0004))
+    spec = TierPhysics("specialist", 0.25, spec_pool_mib, 0.02, 15_000.0, 0.0, 16, 4, StepLaw(0.018, 0.0010))
+    return gate, spec
+
+
+def _paired_workload() -> tuple[list[dict], list[dict]]:
+    raw_rows = []
+    for i in range(16):
+        qid = f"q-{i:02d}"
+        dom = "math" if i < 8 else "mc"
+        easy = dom == "mc" or i % 4 == 0
+        for cap in (0, 512, 4096):
+            raw_rows.append(
+                {
+                    "id": qid,
+                    "domain": dom,
+                    "tier": "gate",
+                    "cap": cap,
+                    "prompt_tokens": 96,
+                    "completion_tokens": 24 + cap // 8,
+                    "parse_status": "valid",
+                    "low_decile_confidence": 0.90 if easy else 0.25,
+                    "correct": easy,
+                }
+            )
+            raw_rows.append(
+                {
+                    "id": qid,
+                    "domain": dom,
+                    "tier": "specialist",
+                    "cap": cap,
+                    "prompt_tokens": 96,
+                    "completion_tokens": 60 if cap == 0 else (240 if cap == 512 else 720),
+                    "parse_status": "valid",
+                    "correct": True if cap == 4096 else (easy or (cap == 512 and i % 2 == 0)),
+                }
+            )
+    return raw_rows, pair_panel_rows(raw_rows)
+
+
+def test_kv_paging_eviction_token_proportional_rebuild_and_capacity_guard() -> None:
+    # Tight specialist KV pool: 150 MiB with gamma = 0.5 MiB/tok (8 MiB per 16-token page).
+    # Single sequence needs 16 prompt + 160 output = 176 tokens = 11 pages = 88 MiB (fits alone),
+    # while two concurrent sequences peak at 176 MiB > 150 MiB, forcing newest-resident preemption & prefix rebuild!
+    gate, _ = _sim_tiers()
+    tight_spec = TierPhysics("specialist", 0.50, 150.0, 0.01, 2000.0, 0.0, 16, 4, StepLaw(0.01, 0.0))
+    row = {
+        "id": "long",
+        "domain": "math",
+        "gate": {"0": {"prompt_tokens": 16, "completion_tokens": 16, "correct": False, "parse_status": "valid", "low_decile_confidence": 0.2}},
+        "specialist": {"4096": {"prompt_tokens": 16, "completion_tokens": 160, "correct": True}},
     }
+    events = [(0.0, row), (0.01, row)]
+    reqs, tel = simulate_cluster(events, (gate, tight_spec), AlwaysSpecialistPolicy(4096))
+    assert len(reqs) == 2 and all(r.quality == 1.0 for r in reqs)
+    spec_tel = tel["tiers"]["specialist"]
+    assert spec_tel["preemptions"] >= 1
+    assert spec_tel["resumptions"] >= 1
+    assert spec_tel["recomputed_tokens"] > 0
+    assert spec_tel["recompute_prefill_seconds"] > 0.0
+
+    # A sequence exceeding an empty replica's entire KV pool must fail fast with KVCapacityError.
+    oversized = {
+        "id": "huge",
+        "domain": "math",
+        "gate": row["gate"],
+        "specialist": {"4096": {"prompt_tokens": 16, "completion_tokens": 400, "correct": True}},
+    }
+    with pytest.raises(KVCapacityError):
+        simulate_cluster([(0.0, oversized)], (gate, tight_spec), AlwaysSpecialistPolicy(4096))
 
 
-class _Control:
-    gamma = (1.0, 1.0)
-    capacity = (1000.0, 1000.0)
+def test_serial_prefill_stall_and_decline_fallback_accounting() -> None:
+    gate, _ = _sim_tiers()
+    spec = TierPhysics("specialist", 0.10, 2000.0, 0.05, 1000.0, 0.0, 16, 4, StepLaw(0.01, 0.0))
+    long_prompt_row = {
+        "id": "r",
+        "domain": "math",
+        "gate": {"0": {"prompt_tokens": 32, "completion_tokens": 16, "correct": False, "parse_status": "valid", "low_decile_confidence": 0.2}},
+        "specialist": {"4096": {"prompt_tokens": 800, "completion_tokens": 200, "correct": True}},
+    }
+    # Arrival 0 is decoding when Arrival 1 enters with an 800-token cold prefill (0.05 + 0.8 = 0.85s).
+    events = [(0.0, long_prompt_row), (1.0, long_prompt_row)]
+    reqs_stall, _ = simulate_cluster(events, (gate, spec), AlwaysSpecialistPolicy(4096), serial_prefill_stall=True)
+    reqs_nostall, _ = simulate_cluster(events, (gate, spec), AlwaysSpecialistPolicy(4096), serial_prefill_stall=False)
+    assert reqs_stall[0].completed > reqs_nostall[0].completed + 0.80
 
-    def __init__(self, modes):
-        self.modes = modes
-        self.calls = []
+    # Explicit `decline` completes immediately at delay=0 with quality=fallback_value and net_value=0.
+    class _DeclineAll:
+        name = "decline-all"
 
-    def choose(self, policy, question, waits, counts, loads):
-        self.calls.append((question, waits, counts, loads))
-        mode = self.modes[question]
-        return mode, GATE_CAP if mode == "G" else 64
+        def decide(self, question: object, snapshot: ClusterSnapshot) -> Decision:
+            del question, snapshot
+            return Decision.decline()
 
-    def expected_seconds(self, tier, question, cap):
-        assert cap == (GATE_CAP if tier == 0 else 64)
-        return 2.0
+        def observe_telemetry(self, snapshot: ClusterSnapshot) -> None:
+            del snapshot
 
-
-def test_fcfs_cold_referral_uses_actual_gate_completion_and_keeps_input_order():
-    model = _Control({"r": "R", "s": "S", "g": "G", "s2": "S", "s3": "S", "resolved": "R"})
-    events = [
-        (3, _record("s3")), (2, _record("s2")),
-        (0, _record("r", gate=3, specialist=2, unresolved=True)),
-        (1, _record("s", specialist=5)), (1.5, _record("g")), (4, _record("resolved")),
-    ]
-    result = replay(events, model, "space-time")
-    assert [r.id for r in result] == ["s3", "s2", "r", "s", "g", "resolved"]
-    assert [r.completion_time for r in result] == [10, 7, 9, 6, 4, 5]
-    assert [r.latency for r in result] == [7, 5, 9, 5, 2.5, 1]
-    assert [(r.mode, r.cap, r.referred) for r in result] == [
-        ("S", 64, False), ("S", 64, False), ("R", 64, True),
-        ("S", 64, False), ("G", 128, False), ("R", 64, False),
-    ]
-    assert all(r.correct for r in result)
-    assert model.calls[3][2] == (2, 1)  # Before referral: only S is active at the specialist.
-    assert model.calls[4][2] == (1, 3)  # Referral joins behind s2, before arrival s3 at t=3.
+    declined_reqs, _ = simulate_cluster(events, (gate, spec), _DeclineAll(), fallback_value=0.25, delay_cost=0.05)
+    assert all(r.declined and r.delay == 0.0 and r.quality == 0.25 and r.net_value == 0.0 for r in declined_reqs)
 
 
-def test_nonanticipating_state_does_not_use_service_length_quality_or_gold():
-    rows = [_record("r", gate=5), _record("g"), _record("t")]
-    alternate = deepcopy(rows)
-    alternate[0]["gate"].update(seconds=50, tokens=128, correct=False, unresolved=True)
-    alternate[0]["gold"] = "900"
-    alternate[0]["specialist"]["64"].update(seconds=40, tokens=97, correct=False)
-    modes = {"r": "R", "g": "G", "t": "G"}
-    a, b = _Control(modes), _Control(modes)
-    arrival_times = [0.0, 0.5, 2.5]
-    result_a = replay(zip(arrival_times, rows), a, "space-time")
-    result_b = replay(zip(arrival_times, alternate), b, "space-time")
-    assert a.calls == b.calls == [
-        ("r", (0.0, 0.0), (0, 0), (0.0, 0.0)),
-        ("g", (1.5, 0.0), (1, 0), (0.178, 0.0)),
-        ("t", (2.0, 0.0), (2, 0), (0.178, 0.0)),
-    ]
-    assert result_a[0].correct and not result_b[0].correct
-    assert result_b[0].latency == 90
+def test_nonstationary_burst_response_and_multi_replica_sqrt_n_scaling() -> None:
+    gate, spec = _sim_tiers(spec_pool_mib=900.0)
+    raw_rows, paired = _paired_workload()
+    summary = summarize_panel(raw_rows, partition="domain", tiers=(gate, spec))
+    inst = build_instance(summary, (gate, spec), delay_cost=0.03, fallback_value=0.10)
 
+    # 1. Non-stationary burst schedule: calm -> 5x traffic spike -> calm recovery.
+    burst_events = nonstationary_events(
+        paired,
+        schedule=[(30.0, 0.4), (25.0, 3.2), (30.0, 0.4)],
+        seed=7,
+    )
+    assert len(burst_events) > 50
+    pd_reqs, pd_tel = simulate_cluster(
+        burst_events,
+        (gate, spec),
+        PrimalDualPolicy(inst, replicas=1, v_scale=1.5, warm_start_load=None),
+        delay_cost=0.03,
+        fallback_value=0.10,
+    )
+    cas_reqs, cas_tel = simulate_cluster(
+        burst_events,
+        (gate, spec),
+        StaticCascadePolicy(inst, gate_cap=0, specialist_cap=4096),
+        delay_cost=0.03,
+        fallback_value=0.10,
+    )
+    pd_sum = summarize_simulation(pd_reqs, pd_tel, sla_seconds=12.0)
+    cas_sum = summarize_simulation(cas_reqs, cas_tel, sla_seconds=12.0)
+    # Closed-loop Primal-Dual protects tail latency and net delay-penalized welfare during the 5x burst.
+    assert pd_sum["p95_delay_seconds"] < cas_sum["p95_delay_seconds"]
+    assert pd_sum["mean_net_value"] > cas_sum["mean_net_value"]
+    assert pd_sum["cvar95_delay_seconds"] >= pd_sum["p95_delay_seconds"]
 
-def test_admission_reserves_maximum_and_catches_oversized_outputs():
-    model = _Control({"s": "S", "r": "R", "g": "G"})
-    model.capacity = (178.0, 156.0)  # 60 prompt + 64 reason + 1 delimiter + 32 answer = 157.
-    with pytest.raises(KVCapacityError, match=r"tier 1 needs 157 MiB.*capacity is 156"):
-        replay([(0, _record("s"))], model, "space-time")
-    assert not replay([(0, _record("r"))], model, "space-time")[0].referred
-    with pytest.raises(KVCapacityError, match="tier 1"):
-        replay([(0, _record("r", unresolved=True))], model, "space-time")
-    model.capacity = (178.0, 157.0)
-    assert replay([(0, _record("s"))], model, "space-time")[0].correct
-    oversized = _record("g")
-    oversized["gate"]["tokens"] = 129
-    with pytest.raises(ValueError, match="output exceeds"):
-        replay([(0, oversized)], model, "space-time")
-    model.capacity = (177.0, 157.0)
-    with pytest.raises(KVCapacityError, match="tier 0 needs 178 MiB"):
-        replay([(0, _record("g"))], model, "space-time")
+    # 2. Multi-replica scaling across replicas n in {1, 4}: per-replica welfare approaches fluid V*(rho)
+    # and scaled optimality gap (n V* - W_n) / sqrt(n) stays bounded.
+    inst_zero_delay = build_instance(summary, (gate, spec), bound_mode=True)
+    rho = 1.2
+    v_star = solve(inst_zero_delay, rho).value
+    scaled_gaps = []
+    for n_rep in (1, 4):
+        ev = poisson_events(paired, rate=n_rep * rho, count=160 * n_rep, seed=42)
+        tp = TwoPriceIndexPolicy(inst_zero_delay, load=rho, replicas=n_rep, z=0.6)
+        r_out, t_out = simulate_cluster(ev, (gate, spec), tp, replicas=n_rep, serial_prefill_stall=False)
+        rep = summarize_simulation(r_out, t_out, warmup_fraction=0.15, fluid_bound_per_replica=v_star)
+        scaled_gaps.append(rep["scaled_gap_over_sqrt_n"])
+        assert rep["mean_ttft_seconds"] > 0.0
+        assert rep["mean_tpot_seconds"] > 0.0
 
-
-def test_poisson_stream_reuses_whole_question_realizations_across_rates():
-    rows = [_record("one"), _record("two")]
-    low = poisson_events(rows, 0.5, 8, 17)
-    high = poisson_events(rows, 1.0, 8, 17)
-    assert low == poisson_events(rows, 0.5, 8, 17)
-    assert low != poisson_events(rows, 0.5, 8, 18)
-    for (slow, first), (fast, second) in zip(low, high, strict=True):
-        assert slow == pytest.approx(2 * fast)
-        assert first is second and any(first is row for row in rows)
-
-
-@pytest.fixture
-def collection(tmp_path):
-    # Protocol-shaped collection records with deterministic fixture timings; not measurements.
-    rows = []
-    for split in ("train", "calibration", "test"):
-        for i in range(1, 7):
-            rows.append(_record(
-                f"{split}-{i}", split=split, question=f"{split} item {i}. " + "Read another sentence. " * i,
-                gate=0.5 + 0.02 * i, specialist=1.5 + 0.02 * i if split != "test" else 4 + 0.02 * i,
-                unresolved=i >= 4,
-            ))
-    for row in rows:
-        if row['split'] == 'train':
-            row['timing_mode'] = 'batch'  # Training fits only the question score.
-    source = tmp_path / "rows.jsonl"
-    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    return source, rows
-
-
-def test_cli_fits_and_writes_paired_results_and_mechanism(collection, tmp_path):
-    source, rows = collection
-    out = tmp_path / "result"
-    script = Path(__file__).resolve().parents[1] / "scripts" / "evaluate.py"
-    subprocess.run([
-        sys.executable, str(script), str(source), "--out-dir", str(out),
-        "--requests", "4",
-    ], check=True, capture_output=True, text=True)
-    aggregate_bytes = (out / "aggregate.json").read_bytes()
-    aggregate = json.loads(aggregate_bytes)
-    manifest = json.loads((out / "manifest.json").read_text())
-    assert manifest["input_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
-    assert manifest["aggregate_sha256"] == hashlib.sha256(aggregate_bytes).hexdigest()
-    assert manifest["fixed_policy_caps"]["specialist"] == CAPS[-1]
-    assert manifest["collection_protocol"]["specialist_reasoning_end_overhead"] == 1
-    assert [run["rate_per_second"] for run in aggregate["runs"]] == pytest.approx([
-        factor / 1.57 for factor in (0.25, 0.75, 1.25, 2.0)
-    ])  # Calibration, never the test seconds.
-    run = aggregate["runs"][1]
-    assert run["requests_per_seed"] == 4
-    test = [row for row in rows if row["split"] == "test"]
-    for seed, replicate in zip((1, 2, 3, 4, 5), run["replicates"], strict=True):
-        assert replicate["seed"] == seed and set(replicate["policies"]) == set(POLICIES)
-        gate = replicate["policies"]["gate"]
-        end = 0.0
-        correct = 0
-        delays = []
-        for arrival, row in poisson_events(test, run["rate_per_second"], 4, seed):
-            end = max(end, arrival) + row["gate"]["seconds"]
-            delays.append(end - arrival)
-            correct += row["gate"]["correct"]
-        assert gate["elapsed_seconds"] == pytest.approx(end)
-        assert gate["mean_cost"] == pytest.approx(0.01 * sum(d**2 for d in delays) / 4)
-        assert gate["goodput"] == pytest.approx(correct / end)
-    paired = run["paired_space_time_minus_comparator"]["gate"]["mean_net_value"]
-    diffs = [rep["policies"]["space-time"]["mean_net_value"] - rep["policies"]["gate"]["mean_net_value"]
-             for rep in run["replicates"]]
-    assert paired["mean"] == pytest.approx(mean(diffs))
-    half_width = 2.7764 * stdev(diffs) / math.sqrt(5)
-    assert paired["ci95"] == pytest.approx([mean(diffs) - half_width, mean(diffs) + half_width])
-    mechanism = aggregate["mechanism"]
-    assert mechanism["fixed_question_id"].startswith("calibration-")
-    idle, *_, high = mechanism["paths"]["joint"]
-    assert idle["fitted_gamma"] == idle["zero_gamma"]  # With zero prices, footprints cannot alter decisions.
-    for state in (idle, high):
-        assert state["zero_gamma"]["fixed_question_specialist_only_depth"] in CAPS
-        assert isinstance(state["fitted_gamma"]["referral_score_regions"], list)
+    assert all(math.isfinite(g) and g < 2.0 * v_star for g in scaled_gaps)
+    ci = batch_means_ci([float((i * 7) % 11) for i in range(100)], blocks=10)
+    assert ci["low"] < ci["mean"] < ci["high"]

@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "two-tier-triage"
-version = "0.1.0"
-description = "Two-tier request routing with priced KV memory and discretionary specialist depth"
+version = "0.2.0"
+description = "Dual-resource space-time operations research and serving control for two-tier LLM routing"
 requires-python = ">=3.11"
 dependencies = ["numpy>=1.23", "scipy>=1.9"]
 
 [project.optional-dependencies]
 data = ["pyarrow>=12"]
+serve = ["aiohttp>=3.9", "transformers>=4.45"]
 test = ["pytest>=7"]
 
 [tool.setuptools.packages.find]

@@ -1,205 +1,249 @@
-"""Fluid program invariants on an instance with a closed-form answer, and the dev-run loader end to end."""
+"""Unit tests for triage.fluid: T2/T3/T4 phase structure, balance analysis, parametric load path, and Prop 9."""
 
-import json
+from __future__ import annotations
+
 import math
-from pathlib import Path
-import subprocess
-import sys
 
-import pytest
-
-from triage import fluid
-from triage.fluid import GATE, SPECIALIST, Action, Instance
-
-# One class. The gate has one slot, ample memory and one action worth 0.3 with S = 1. The specialist
-# has b = 1 and mu = 1.5, cap 0 with (S, F) = (1, 1) worth 0.4 and cap 512 with (2, 4) worth 0.6, so
-# f is 1 and 2 at the caps and the memory per slot, 1.5, lies between them. Against the gate the
-# reduced values 0.1 and 0.3 rank cap 512 first per slot and cap 0 first per MiB, so the saturated
-# specialist mixes both caps at rates 0.5 and 0.25, which fill both rows. Against decline cap 0
-# ranks first on both and serves 1 per second on the slot row.
-PINNED = Instance((Action("c", (0, None), .3, (1., 0.), (.5, 0.)), Action("c", (None, 0), .4, (0., 1.), (0., 1.)),
-                   Action("c", (None, 512), .6, (0., 2.), (0., 4.))), {"c": 1.}, (1., 1.), (100., 1.5))
-
-
-def t4(cascade_value: float, gate_slots: float) -> Instance:
-    """The formulation's T4 example: gate, direct and cascade worth 1, 3 and the cascade value, with
-    S_g = 1, S_dir = 2, pi S_cas = 0.5, one specialist slot and memory that never binds."""
-    return Instance((Action("c", (0, None), 1., (1., 0.), (1., 0.)), Action("c", (None, 0), 3., (0., 2.), (0., 2.)),
-                     Action("c", (0, 0), cascade_value, (1., .5), (1., .5))), {"c": 1.}, (gate_slots, 1.), (1e9, 1e9))
+from triage.analysis import summarize_panel
+from triage.fluid import (
+    GATE,
+    SPECIALIST,
+    Action,
+    Instance,
+    balance_analysis,
+    boundaries,
+    build_instance,
+    phase,
+    phase_map,
+    solve,
+    solve_margined,
+    trace_load_path,
+)
+from triage.physics import StepLaw, TierPhysics, VisitMoments
 
 
-def dual_value(instance, solution, load):
-    rows = {f"{fluid.TIERS[j]}:{kind}": instance.capacity(j, kind) for j in (GATE, SPECIALIST) for kind in fluid.KINDS}
-    return (math.fsum(load * share * solution.prices[f"demand:{d}"] for d, share in instance.mix.items())
-            + math.fsum(price * rows[name] for name, price in solution.prices.items() if name in rows))
+def _two_tier_physics(slope: float = 0.0012) -> tuple[TierPhysics, TierPhysics]:
+    gate = TierPhysics(
+        name="gate",
+        gamma=0.10,
+        capacity_mib=2000.0,
+        setup_seconds=0.01,
+        prefill_rate=20_000.0,
+        fixed_mib=0.0,
+        block_tokens=16,
+        max_num_seqs=8,
+        rate_law=StepLaw(0.008, 0.0002),
+    )
+    spec = TierPhysics(
+        name="specialist",
+        gamma=0.20,
+        capacity_mib=2400.0,
+        setup_seconds=0.02,
+        prefill_rate=20_000.0,
+        fixed_mib=0.0,
+        block_tokens=16,
+        max_num_seqs=8,
+        rate_law=StepLaw(0.015, slope),
+        memory_factor=0.95,
+    )
+    return gate, spec
 
 
-def test_phases_plateau_and_saturation_match_the_closed_form():
-    bounds = fluid.boundaries(PINNED)
-    assert (bounds.rho_1, bounds.rho_2, bounds.rho_g, bounds.rho_hat) == pytest.approx((.375, .75, 1.75, 2.))
-    assert [fluid.phase(x, bounds) for x in (.2, .5, 1., 1.9, 3.)] == ["I", "II", "III", "IV", "saturated"]
-    for load in (.75, 1., 1.5, 1.75):  # Proposition 10(d): the specialist's plan does not move on the plateau.
-        solution = fluid.solve(PINNED, load)
-        assert solution.rates == pytest.approx((load - .75, .5, .25))
-        assert solution.value == pytest.approx(.3 * load + .125)
-        assert {"specialist:slots", "specialist:memory"} <= set(solution.binding)
-    assert fluid.solve(PINNED, 1.).prices["demand:c"] == pytest.approx(.3)  # The gate is the marginal server.
-    for load in (2., 5., 50.):  # T2: past rho_hat the saturated plan is optimal and V* stops growing.
-        solution = fluid.solve(PINNED, load)
-        assert solution.rates == pytest.approx((1., 1., 0.)) and solution.value == pytest.approx(.7)
-    # T3: the band holds against the gate and fails against decline, and the plateau's two-cap mix
-    # reproduces the balance cap, where f equals the memory per slot.
-    test = fluid.balance(PINNED, "c", {"gate": .3, "decline": 0.})
-    assert test["balance_cap"] == pytest.approx(512 * (2 ** (1 / 3) - 1)) and test["interior"]
-    assert test["k_over_f"] == pytest.approx(2.)
-    assert test["alternatives"]["gate"]["eps_delta"] / test["eps_s"] == pytest.approx(1.6)
-    assert test["alternatives"]["gate"]["in_band"] and not test["alternatives"]["decline"]["in_band"]
-    assert fluid.equivalent_cap(PINNED, bounds.plateau, "c", SPECIALIST) == pytest.approx(test["balance_cap"])
-    assert fluid.equivalent_cap(PINNED, bounds.saturated, "c", SPECIALIST) == 0.
+def test_single_class_four_phase_structure_and_plateau_pinning() -> None:
+    # Construct a clean single-class instance with interior balance cap and nonempty Phase III plateau.
+    actions = (
+        Action("all", (0, None), quality=0.45, value=0.45, slot=(0.25, 0.0), memory=(40.0, 0.0)),
+        Action("all", (None, 0), quality=0.60, value=0.60, slot=(0.0, 1.0), memory=(0.0, 100.0)),
+        Action("all", (None, 1024), quality=0.80, value=0.80, slot=(0.0, 2.0), memory=(0.0, 450.0)),
+        Action("all", (None, 4096), quality=0.91, value=0.91, slot=(0.0, 4.0), memory=(0.0, 1600.0)),
+        Action("all", (0, 1024), threshold=0.5, quality=0.82, value=0.82, slot=(0.25, 1.0), memory=(40.0, 225.0), referral_prob=0.5),
+    )
+    inst = Instance(actions=actions, mix={"all": 1.0}, slots=(8.0, 8.0), memory=(2000.0, 2400.0))
+    b = boundaries(inst)
+    assert 0.0 < b.rho_1 < b.rho_2 < b.rho_g < b.rho_hat
+    assert phase(0.5 * b.rho_1, b) == "I"
+    assert phase(0.5 * (b.rho_1 + b.rho_2), b) == "II"
+    assert phase(0.5 * (b.rho_2 + b.rho_g), b) == "III"
+    assert phase(0.5 * (b.rho_g + b.rho_hat), b) == "IV"
+    assert phase(b.rho_hat + 1.0, b) == "saturated"
+
+    # Strong duality check: primal objective equals sum of dual prices * capacities/demands.
+    rho_mid = 0.5 * (b.rho_2 + b.rho_g)
+    sol = solve(inst, rho_mid)
+    dual_obj = (
+        rho_mid * sol.prices["demand:all"]
+        + 8.0 * sol.prices["gate:slots"]
+        + 2000.0 * sol.prices["gate:memory"]
+        + 8.0 * sol.prices["specialist:slots"]
+        + 2400.0 * sol.prices["specialist:memory"]
+    )
+    assert math.isclose(sol.value, dual_obj, rel_tol=1e-9)
 
 
-@pytest.mark.parametrize("load", [.1, .375, .6, 1., 1.9, 4.])
-def test_value_bounds_a_feasible_policy_and_equals_the_dual(load):
-    solution = fluid.solve(PINNED, load)
-    gate = min(load, 1.)  # Gate first, then specialist cap 0 on what remains, within one slot each.
-    assert solution.value >= .3 * gate + .4 * min(load - gate, 1.) - 1e-12
-    assert solution.value <= .6 * load + 1e-12
-    assert solution.value == pytest.approx(dual_value(PINNED, solution, load))
+def test_balance_analysis_fixes_bound_mode_rate_mismatch_and_uce_diagnostics() -> None:
+    # Compare two specialist tiers with identical r(8) = 40 tok/s, zero prefill stall, and memory_factor=1.0,
+    # where one has constant decode rate (r(1)=40) and the other has steep batch degradation (r(1)=100).
+    # In `--bound` mode, evaluating S_b and F_b at common balance rate r(b) keeps balance_cap and k/f invariant!
+    spec_const = TierPhysics("specialist", 0.25, 1600.0, 0.0, math.inf, 0.0, 16, 8, StepLaw(0.025, 0.0))
+    spec_sloped = TierPhysics("specialist", 0.25, 1600.0, 0.0, math.inf, 0.0, 16, 8, StepLaw(0.005, 0.0025))
+    assert math.isclose(spec_const.rate(8), spec_sloped.rate(8))
+    assert spec_sloped.rate(1) > 2.0 * spec_const.rate(1)
+
+    gate = TierPhysics("gate", 0.1, 1000.0, 0.0, math.inf, 0.0, 16, 8, StepLaw(0.01, 0.0))
+
+    def make_inst(spec: TierPhysics, bound_mode: bool, qualities: tuple[float, float, float]) -> Instance:
+        acts = []
+        for cap, z, q in zip((0, 1024, 4096), (120, 600, 1800), qualities, strict=True):
+            vm = VisitMoments.from_observations(spec, [128], [z])
+            s_full, f_full, _ = vm.footprints(spec.rate(8), stall_concurrency=1.0)
+            s_1, f_1, f2_1 = vm.footprints(spec.rate(1), stall_concurrency=1.0)
+            acts.append(
+                Action(
+                    cls="math",
+                    caps=(None, cap),
+                    quality=q,
+                    value=q,
+                    slot=(0.0, s_full),
+                    memory=(0.0, f_1 if bound_mode else f_full),
+                    memory2=(0.0, f2_1),
+                    primitives=(None, vm),
+                )
+            )
+        return Instance(tuple(acts), {"math": 1.0}, (8.0, 8.0), (1000.0, 1600.0), tiers=(gate, spec), bound_mode=bound_mode)
+
+    bal_const = balance_analysis(make_inst(spec_const, True, (0.40, 0.72, 0.90)), "math", {"gate": 0.25})
+    bal_sloped = balance_analysis(make_inst(spec_sloped, True, (0.40, 0.72, 0.90)), "math", {"gate": 0.25})
+    assert bal_const["interior"] is True and bal_sloped["interior"] is True
+    assert math.isclose(bal_const["balance_cap"], bal_sloped["balance_cap"], rel_tol=1e-12)
+    assert math.isclose(bal_const["k_over_f"], bal_sloped["k_over_f"], rel_tol=1e-12)
+    assert bal_sloped["k_over_f"] > 1.5
+
+    # In prediction mode (bound_mode=False), batch throughput elasticity < 1 narrows eps_f_effective < eps_f.
+    bal_pred = balance_analysis(make_inst(spec_sloped, False, (0.40, 0.72, 0.90)), "math", {"gate": 0.25})
+    assert 0.0 < bal_pred["batch_throughput_elasticity"] < 1.0
+    assert bal_pred["eps_s"] < bal_pred["eps_f_effective"] < bal_pred["eps_f"]
+
+    # Non-concave S-shaped curve: knot 1024 sits below the (0, 4096) UCE chord.
+    bal_s_curve = balance_analysis(make_inst(spec_const, True, (0.40, 0.42, 0.92)), "math", {"gate": 0.25})
+    assert bal_s_curve["concave_in_slot_time"] is False
+    assert bal_s_curve["locally_convex_at_balance"] is True
+    assert bal_s_curve["uce_caps"] == [0, 4096]
+    assert bal_s_curve["uce_bridge"] == [0, 4096]
 
 
-@pytest.mark.parametrize("cascade_value, gate_slots, shares", [
-    (2.5, 100., {.4: 0., 1.: 2 / 3, 2.: 1., 4.: .5}),  # I to III: the share rises to 1 at rho_2 = 2, then falls as 2/rho.
-    (2.5, 1., {1.: 2 / 3, 1.25: .8, 2.: .5}),  # The gate fills at rho_g = 1.25 inside phase II.
-    (1.6, 3., {3.: 2 / 3, 3.25: 1 / 3.25, 3.5: 0., 5.: 0.}),  # (iii) fails: direct service displaces referrals.
-])
-def test_cascade_share_rises_and_falls_as_t4_states(cascade_value, gate_slots, shares):
-    instance = t4(cascade_value, gate_slots)
-    for load, share in shares.items():
-        solution = fluid.solve(instance, load)
-        assert fluid.cascade_rate(instance, solution, "c") / load == pytest.approx(share, abs=1e-9)
-        assert solution.value == pytest.approx(dual_value(instance, solution, load))
-    bounds = fluid.boundaries(instance)
-    assert (bounds.rho_1, bounds.rho_2) == pytest.approx((.5, 2.))
-    assert (bounds.rho_2 <= bounds.rho_g) == (gate_slots >= 2)  # Phase III exists only if y_g >= rho_2 Lambda.
+def test_trace_load_path_exact_piecewise_concavity_and_multiclass_transitions() -> None:
+    # Two-class instance where Class A saturates specialist early while Class B shifts across cascades.
+    actions = (
+        Action("A", (0, None), quality=0.30, value=0.30, slot=(0.2, 0.0), memory=(30.0, 0.0)),
+        Action("A", (None, 4096), quality=0.95, value=0.95, slot=(0.0, 3.0), memory=(0.0, 900.0)),
+        Action("A", (0, 1024), threshold=0.5, quality=0.85, value=0.85, slot=(0.2, 0.8), memory=(30.0, 180.0), referral_prob=0.5),
+        Action("B", (0, None), quality=0.70, value=0.70, slot=(0.2, 0.0), memory=(30.0, 0.0)),
+        Action("B", (None, 1024), quality=0.82, value=0.82, slot=(0.0, 1.2), memory=(0.0, 260.0)),
+    )
+    inst = Instance(actions=actions, mix={"A": 0.5, "B": 0.5}, slots=(8.0, 8.0), memory=(2000.0, 2400.0))
+    segs = trace_load_path(inst)
+    assert len(segs) >= 3
+    assert segs[0].rho_low == 0.0
+    assert math.isclose(segs[-1].rho_high, boundaries(inst).rho_hat, rel_tol=1e-7)
+
+    # Check exact continuity, decreasing marginal value slopes, and exact agreement with solve() on interior points.
+    slopes = []
+    for seg in segs:
+        mid = 0.5 * (seg.rho_low + seg.rho_high)
+        interp_val = 0.5 * (seg.sol_low.value + seg.sol_high.value)
+        exact_mid = solve(inst, mid)
+        assert math.isclose(interp_val, exact_mid.value, rel_tol=1e-6, abs_tol=1e-7)
+        slopes.append((seg.sol_high.value - seg.sol_low.value) / (seg.rho_high - seg.rho_low))
+    assert all(s1 >= s2 - 1e-6 for s1, s2 in zip(slopes, slopes[1:]))
 
 
-def write_run(directory: Path, split="dev", accuracy=(.5, .7, .6), second=3000., passed=False, cascades=True):
-    caps = ("0", "512", "2048")
-    cell = lambda scale: {  # noqa: E731
-        "accuracy": {c: {"n": 20, "mean": a} for c, a in zip(caps, accuracy)},
-        "moments": {c: {"E[Z]": 50. * scale * (i + 1), "E[Z^2]": second * (scale * (i + 1)) ** 2,
-                        "E[prompt_tokens]": 100.} for i, c in enumerate(caps)}}
-    directory.mkdir()
-    (directory / "plan.json").write_text(json.dumps(
-        {"study": "stage2-collect", "split": split, "questions_per_domain": {"math": 30, "code": 20}}))
-    analysis = {"gate_check": {"passed": passed},
-                "tiers": {tier: {d: cell(scale) for d in ("math", "code")} for tier, scale in (("gate", 1), ("specialist", 2))}}
-    if cascades:  # Every pair refers half the questions, gains 0.2 and decodes E[Z | I] = 200, E[Z^2 | I] = 50,000.
-        given = {"E[Z]": 200., "E[Z^2]": 50000., "E[prompt_tokens]": 100.}
-        pairs = {c: {"referral_gain": {"mean": .2}, "moments_given_I": given} for c in caps}
-        analysis["cascades"] = {d: {c: {"P[I]": .5, "specialist": pairs} for c in caps} for d in ("math", "code")}
-    (directory / "analysis.json").write_text(json.dumps(analysis))
-    probe = {"max_num_seqs": 8, "measured_rates": {"1": 10., "8": 10.}, "gamma_mib_per_token": .125,
-             "capacity_mib": 2000., "setup_seconds": .5, "fixed_mib_per_sequence": 0., "block_tokens": 16}
-    (directory / "physics.json").write_text(json.dumps({"compatible": True, "tiers": {"gate": probe, "specialist": probe}}))
-    (directory / "capacity.json").write_text(json.dumps(capacity_aggregate(.1, .01)))
-    return directory
+def test_solve_margined_clamps_small_replica_capacities_and_uses_f2() -> None:
+    actions = (
+        Action("all", (0, None), quality=0.5, value=0.5, slot=(0.4, 0.0), memory=(60.0, 0.0), memory2=(3600.0, 0.0)),
+        Action("all", (None, 4096), quality=0.9, value=0.9, slot=(0.0, 2.5), memory=(0.0, 1100.0), memory2=(0.0, 1.1e6)),
+    )
+    inst = Instance(actions=actions, mix={"all": 1.0}, slots=(4.0, 4.0), memory=(1200.0, 1500.0))
+
+    # Even extreme z on replicas=1 or 2 never raises LP infeasibility because capacities clamp cleanly at 0.0.
+    extreme = solve_margined(inst, load=5.0, z=25.0, replicas=1, conservative_sigma=True)
+    assert extreme.value == 0.0
+    assert math.isclose(extreme.decline_rates["all"], 5.0)
+
+    # Data-driven T5(b) F_2 margin preserves strictly more welfare than worst-case conservative_sigma.
+    f2_sol = solve_margined(inst, load=3.0, z=1.5, replicas=4, conservative_sigma=False)
+    cons_sol = solve_margined(inst, load=3.0, z=1.5, replicas=4, conservative_sigma=True)
+    unmargined = solve(inst, load=3.0)
+    assert unmargined.value >= f2_sol.value >= cons_sol.value
 
 
-def capacity_aggregate(step: float, slope: float, complete: bool = True) -> dict:
-    """Two cells whose rates follow 1/(step + slope N) exactly; memory binds in the first, at 90% of the pool."""
-    rates = lambda counts: {str(n): {"seconds": 10. * n, "tokens_per_stream_second": 1 / (step + slope * n)}  # noqa: E731
-                            for n in counts}
-    return {"complete": complete, "cells": [
-        {"summary": {"binding": "memory", "mean_kv_fraction": .9, "stream_rate_by_running": rates((1, 2, 3))}},
-        {"summary": {"binding": "slots", "mean_kv_fraction": .5, "stream_rate_by_running": rates((8, 16))}}]}
+def test_proposition_9_partition_refinement_monotonicity_and_fast_gate_default() -> None:
+    gate, spec = _two_tier_physics()
+    # Heterogeneous 3-domain panel where prompt length and domain strongly differentiate specialist gains.
+    rows = []
+    questions = {}
+    templates = {
+        "math": "Compute the exact rational integral of x^2.",
+        "mc": "Pick the true statement:\n\nA. One\nB. Two\nC. Three\nD. Four",
+        "code": "Read N from standard input and print N!.\nSample Input:\n4",
+    }
+    for d_idx, dom in enumerate(("math", "mc", "code")):
+        for q_idx in range(10):
+            qid = f"{dom}-{q_idx}"
+            long_q = q_idx >= 5
+            questions[qid] = templates[dom] + (" Additional specification details." * (8 if long_q else 0))
+            p_tok = (360 if long_q else 110) + 10 * d_idx
+            for cap in (0, 1024, 4096):
+                # MC is easy on gate; math/code long questions gain heavily on specialist.
+                g_corr = (dom == "mc" and q_idx >= 2) or (not long_q and q_idx >= 7)
+                s_corr = True if (cap == 4096 and (dom != "code" or q_idx >= 2)) else (cap >= 1024 and not long_q)
+                rows.append(
+                    {
+                        "id": qid,
+                        "domain": dom,
+                        "tier": "gate",
+                        "cap": cap,
+                        "prompt_tokens": p_tok,
+                        "completion_tokens": 25 + cap // 3,
+                        "parse_status": "valid",
+                        "low_decile_confidence": 0.85 if g_corr else 0.30,
+                        "correct": g_corr,
+                    }
+                )
+                rows.append(
+                    {
+                        "id": qid,
+                        "domain": dom,
+                        "tier": "specialist",
+                        "cap": cap,
+                        "prompt_tokens": p_tok + 6,
+                        "completion_tokens": (900 if long_q else 220) + cap // 2,
+                        "parse_status": "valid",
+                        "correct": s_corr,
+                    }
+                )
 
+    instances = {}
+    for scheme in ("blind", "geometry", "domain", "domain_length"):
+        summary = summarize_panel(rows, questions=questions, partition=scheme, tiers=(gate, spec))
+        instances[scheme] = build_instance(summary, (gate, spec))  # Default gate_max_cap=0 (Fast-Gate).
 
-def read(directory: Path):
-    return [json.loads((directory / name).read_text()) for name in ("analysis.json", "plan.json", "physics.json")]
+    # Fast-Gate default excludes gate caps > 0; unrestricted gate_max_cap=None includes them.
+    assert all(a.caps[GATE] in (None, 0) for a in instances["domain"].actions)
+    unrestricted = build_instance(
+        summarize_panel(rows, questions=questions, partition="domain", tiers=(gate, spec)),
+        (gate, spec),
+        gate_max_cap=None,
+    )
+    assert any(a.caps[GATE] == 4096 for a in unrestricted.actions)
 
+    # Proposition 9: refining the observable partition monotonically increases fluid optimal welfare at every load.
+    for rho in (0.5, 2.0, 6.0, 15.0):
+        v_blind = solve(instances["blind"], rho).value
+        v_geom = solve(instances["geometry"], rho).value
+        v_dom = solve(instances["domain"], rho).value
+        v_dom_len = solve(instances["domain_length"], rho).value
+        assert v_blind <= v_geom + 1e-9
+        assert v_blind <= v_dom + 1e-9 <= v_dom_len + 1e-9
 
-def build(analysis, plan, physics, specialist=None, **settings):
-    """The program on both test domains, both tiers at the probe's rates unless a specialist rate is given."""
-    tiers = fluid.physics_tiers(physics)
-    rates = (fluid.probe_rate(tiers[GATE]), specialist or fluid.probe_rate(tiers[SPECIALIST]))
-    return fluid.build(analysis, plan, tiers, rates, ["math", "code"], **settings)
-
-
-def test_dev_run_builds_the_program_and_the_script_registers_it(tmp_path):
-    run = write_run(tmp_path / "run")
-    analysis, plan, physics = read(run)
-    setting = {"specialist_slots": 8, "pool_fraction": .5}
-    instance = build(analysis, plan, physics, **setting)
-    assert instance.mix == {"math": .6, "code": .4} and instance.memory == (2000., 1000.)
-    gate = [a for a in instance.actions if a.domain == "code" and a.tier == GATE]
-    assert [a.value for a in gate] == pytest.approx([.5, .65, .65])  # The dip at cap 2,048 is pooled.
-    # m0 = 12.5 MiB, S = 0.5 + 50/10 and F = 12.5 * 0.5 + (12.5 * 50 + 0.125 * 3000/2)/10.
-    assert gate[0].slot + gate[0].memory == pytest.approx((5.5, 0., 87.5, 0.))
-    # The referred visit has S = 0.5 + 200/10 = 20.5 and F = 6.25 + (12.5 * 200 + 0.125 * 50000/2)/10 = 568.75,
-    # counted with probability 1/2. Its value is the gate's 0.5 plus the gain, less the delay of both visits.
-    cascade, = [a for a in build(analysis, plan, physics, delay_cost=.01, **setting).actions
-                if a.domain == "code" and a.caps == (0, 512)]
-    assert cascade.slot + cascade.memory == pytest.approx((5.5, 10.25, 87.5, 284.375))
-    assert cascade.value == pytest.approx(.5 + .2 - .01 * (5.5 + 10.25))
-    del analysis["cascades"]  # An analysis from before the cascade fields gives direct service only.
-    assert len(instance.actions) == 2 * (6 + 9)
-    assert all(a.tier is not None for a in build(analysis, plan, physics, **setting).actions)
-    script = Path(__file__).resolve().parents[1] / "scripts/phase-map.py"
-    command = [sys.executable, str(script), str(run), str(run / "physics.json"), str(run / "capacity.json"),
-               "--setting", "8", "0.5"]
-    refused = subprocess.run(command, capture_output=True, text=True)
-    assert refused.returncode != 0 and "--provisional" in refused.stderr
-    done = subprocess.run(command + ["--provisional"], capture_output=True, text=True, check=True)
-    report = json.loads(done.stdout)
-    assert report["provisional"] and report["cascades"] and len(report["settings"][0]["loads"]) == 33
-    assert set(report["settings"][0]["loads"][0]["cascade_share"]) == {"math", "code"}
-    assert set(report["settings"][0]["balance"]) == {"math", "code"}
-    assert report["mode"] == "prediction" and report["memory_factor"] == report["memory_factor_measured"] == pytest.approx(.9)
-    assert report["specialist_rate_law"] == pytest.approx({"step": .1, "slope": .01})
-    bound = json.loads(subprocess.run(command + ["--provisional", "--bound"], capture_output=True, text=True,
-                                      check=True).stdout)
-    assert bound["mode"] == "bound" and bound["memory_factor"] == 1. and bound["settings"][0]["memory_mib"] == [2000., 1000.]
-
-
-def test_capacity_rate_law_and_memory_factor_are_read_from_the_aggregate():
-    law, u = fluid.capacity_physics(capacity_aggregate(.02, .0003))
-    assert (law.step, law.slope, u) == pytest.approx((.02, .0003, .9))
-    with pytest.raises(ValueError, match="not complete"):
-        fluid.capacity_physics(capacity_aggregate(.02, .0003, complete=False))
-    with pytest.raises(ValueError, match="do not fall"):
-        fluid.capacity_physics(capacity_aggregate(.02, -.0003))
-
-
-@pytest.mark.parametrize("memory_factor, visits", [
-    (.875, 5 * (1 / (.05 + .00625 * 5)) / 300),  # Prediction: memory holds N* = 175/35 = 5 visits at r(5).
-    (None, 8 * 10 / 300),  # T1 bound: slots bind at r(8) = 10, since memory at r(1) would allow more.
-])
-def test_saturated_specialist_completes_running_visits_at_their_rate(tmp_path, memory_factor, visits):
-    # The rate sketch: with no setup a saturated tier runs N* = min(b, u mu / f) visits and completes
-    # N* r(N*) / E[Z] per second. Specialist code at cap 2,048 has E[Z] = 300 and f = 12.5 + 0.125 * 108000/600 = 35,
-    # the pool is 200 MiB and r(N) = 1/(0.05 + 0.00625 N), so r(1) = 17.8, r(5) = 12.3 and r(8) = 10.
-    analysis, plan, physics = read(write_run(tmp_path / "run"))
-    for probe in physics["tiers"].values():
-        probe["setup_seconds"] = 0.
-    instance = build(analysis, plan, physics, fluid.StepLaw(.05, .00625), specialist_slots=8, pool_fraction=.1,
-                     memory_factor=memory_factor, delay_cost=.001)
-    action, = [a for a in instance.actions if a.domain == "code" and a.caps == (None, 2048)]
-    alone = fluid.solve(Instance((action,), {"code": 1.}, instance.slots, instance.memory))
-    assert alone.rates[0] == pytest.approx(visits)
-    single = .05 + .00625 * (5 if memory_factor else 1)  # The delay is charged at r(N*), or at r(1) in the bound.
-    assert action.value == pytest.approx(.65 - .001 * 300 * single)
-
-
-@pytest.mark.parametrize("change", ["heldout", "accuracy", "jensen", "missing", "referral"])
-def test_held_out_or_malformed_runs_are_refused(tmp_path, change):
-    run = write_run(tmp_path / "run", split="heldout" if change == "heldout" else "dev",
-                    accuracy=(.5, 1.2, .6) if change == "accuracy" else (.5, .7, .6),
-                    second=2000. if change == "jensen" else 3000.)
-    analysis, plan, physics = read(run)
-    if change == "missing":
-        del analysis["tiers"]["specialist"]["code"]["moments"]["512"]["E[Z^2]"]
-    if change == "referral":
-        analysis["cascades"]["code"]["0"]["P[I]"] = 0.  # A referral gain without referred questions.
-    with pytest.raises(ValueError):
-        build(analysis, plan, physics, specialist_slots=8, pool_fraction=1.)
+    pm = phase_map(instances["domain"], loads=[1.0, 4.0])
+    assert len(pm["loads"]) == 2 and len(pm["segments"]) >= 1

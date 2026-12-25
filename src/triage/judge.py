@@ -1,10 +1,8 @@
-"""Grade one Python stdin/stdout answer with a provisioned CPython WASI runtime.
+"""Capability-isolated CPython WASI code judge and atomic compressed cell I/O.
 
-Only trusted judge code runs in the host worker (`python -I -S -B judge.py`). The
-WASI guest gets fresh memory, stdin, bounded stdout/stderr and a read-only
-stdlib; there are no inherited environment variables, directories or sockets.
-The runtime directory must be provisioned by a trusted operator, not supplied
-by a candidate. See scripts/stage1-judge-setup.py for the pinned artifacts.
+Candidate Python programs execute inside a fresh Wasmtime guest with bounded memory,
+instruction fuel, wall-clock alarm, and read-only stdlib, without host network,
+credentials, or mutable directories.
 """
 
 from __future__ import annotations
@@ -13,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 import errno
+import gzip
 import hashlib
 import importlib
 import json
@@ -24,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 from types import ModuleType
-
+from typing import Any
 
 DEFAULT_RUNTIME_DIR = Path.home() / ".local/state/routing/stage1/judge"
 CPYTHON_VERSION = "3.13.17"
@@ -64,7 +63,7 @@ except (MemoryError, RecursionError, OverflowError):
 @dataclass(frozen=True)
 class CodeScore:
     correct: bool
-    readable: bool | None  # None means syntax could not be checked in the sandbox.
+    readable: bool | None
     diagnostic: str
     passed_tests: int
     total: int
@@ -72,11 +71,51 @@ class CodeScore:
 
     @property
     def scored(self) -> bool:
-        """Exclude infrastructure and unusable benchmark data from accuracy."""
+        """Exclude infrastructure and invalid benchmark case errors from accuracy denominators."""
         return self.diagnostic not in {"infrastructure_error", "invalid_cases"}
 
 
-def _extract(text: str) -> str | None:
+def write_cell(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    """Atomically write gzipped JSONL rows so preempted jobs never leave partial cells."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    data = "".join(json.dumps(dict(row), ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n" for row in rows)
+    temporary.write_bytes(gzip.compress(data.encode("utf-8")))
+    temporary.replace(path)
+
+
+def read_cell(path: Path) -> list[dict]:
+    """Read a gzipped JSONL cell, verifying its gzip CRC."""
+    return [json.loads(line) for line in gzip.decompress(path.read_bytes()).splitlines() if line.strip()]
+
+
+def usable_cpus(cgroup: Path = Path("/sys/fs/cgroup")) -> int:
+    """Return process CPU affinity capped by cgroup v2/v1 CPU quota."""
+    cpus = len(os.sched_getaffinity(0))
+    if (cgroup / "cpu.max").is_file():
+        quota, period = (cgroup / "cpu.max").read_text(encoding="utf-8").split()
+    elif (cgroup / "cpu/cpu.cfs_quota_us").is_file():
+        quota = (cgroup / "cpu/cpu.cfs_quota_us").read_text(encoding="utf-8").strip()
+        period = (cgroup / "cpu/cpu.cfs_period_us").read_text(encoding="utf-8").strip()
+    else:
+        return cpus
+    return cpus if quota in ("max", "-1") else max(1, min(cpus, int(quota) // int(period)))
+
+
+def runtime_checksums(runtime: Path) -> str:
+    """Build SHA-256 checksum manifest for all files in the WASI judge directory."""
+    checks = []
+    for path in sorted(runtime.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"unexpected symlink in WASI runtime: {path}")
+        if path.is_file() and path != runtime / "SHA256SUMS":
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            checks.append(f"{digest}  {path.relative_to(runtime).as_posix()}\n")
+    return "".join(checks)
+
+
+def _extract_source(text: str) -> str | None:
     if not isinstance(text, str) or len(text) > MAX_SOURCE_BYTES:
         return None
     text = text.replace("\r\n", "\n")
@@ -101,9 +140,9 @@ def _extract(text: str) -> str | None:
         return None
 
 
-def _cases(cases: Sequence[Mapping[str, object]]) -> list[tuple[str, str]]:
+def _validate_cases(cases: Sequence[Mapping[str, object]]) -> list[tuple[str, str]]:
     if not 0 < len(cases) <= MAX_CASES:
-        raise ValueError(f"expected 1–{MAX_CASES} stdin cases")
+        raise ValueError(f"expected 1..{MAX_CASES} stdin cases")
     size = 0
     result = []
     for case in cases:
@@ -115,62 +154,44 @@ def _cases(cases: Sequence[Mapping[str, object]]) -> list[tuple[str, str]]:
         for stream in (stdin, expected):
             byte_count = len(stream.encode("utf-8"))
             if byte_count > MAX_STREAM_BYTES:
-                raise ValueError("case stream exceeds the byte limit")
+                raise ValueError("case stream exceeds byte limit")
             size += byte_count
         if size > MAX_CASE_BYTES:
-            raise ValueError("combined cases exceed the byte limit")
+            raise ValueError("combined cases exceed byte limit")
         result.append((stdin, expected))
     return result
 
 
-def _same_output(actual: bytes, expected: str) -> bool:
+def same_stdout(actual: bytes | str, expected: str) -> bool:
+    """Linewise exact or finite Decimal-token equality comparator."""
     try:
-        lines = actual.decode("utf-8").strip().split("\n")
+        decoded = actual.decode("utf-8") if isinstance(actual, bytes) else actual
     except UnicodeError:
         return False
+    lines = decoded.strip().split("\n")
     target = expected.strip().split("\n")
     if len(lines) != len(target):
         return False
-    for got, want in zip(lines, target):
+    for got, want in zip(lines, target, strict=True):
         if got.strip() == want.strip():
             continue
-        # LiveCodeBench stdin grading also accepts equal numeric tokens on a line.
         try:
             a, b = ([Decimal(token) for token in line.split()] for line in (got, want))
-            if a != b or not all(token.is_finite() for token in a):
+            if a != b or not all(token.is_finite() for token in a + b):
                 return False
         except (InvalidOperation, ValueError):
             return False
     return True
 
 
-def runtime_checksums(runtime: Path) -> str:
-    """Build the installed-file checksum manifest, excluding the manifest itself."""
-    checks = []
-    for path in sorted(runtime.rglob("*")):
-        if path.is_symlink():
-            raise ValueError(f"unexpected symlink in runtime: {path}")
-        if path.is_file() and path != runtime / "SHA256SUMS":
-            with path.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            checks.append(f"{digest}  {path.relative_to(runtime).as_posix()}\n")
-    return "".join(checks)
-
-
 def score_code(text: str, cases: Sequence[Mapping[str, object]], runtime_dir: str | Path) -> CodeScore:
-    """Grade LCB case mappings {'input': str, 'output': str, 'testtype': 'stdin'}.
-
-    One labelled Python fence (optionally surrounded by prose) or a raw Python
-    program is accepted. Only the supplied benchmark cases are used, in order;
-    grading stops at the first failure. Infrastructure/data errors are not
-    measurements: check `scored` before using `correct` in any denominator.
-    """
+    """Grade one Python stdin/stdout program inside an isolated WASI worker process."""
     total = len(cases)
     try:
-        checked = _cases(cases)
+        checked = _validate_cases(cases)
     except ValueError as exc:
         return CodeScore(False, None, "invalid_cases", 0, total, str(exc))
-    source = _extract(text)
+    source = _extract_source(text)
     if source is None:
         return CodeScore(False, False, "invalid_source", 0, total)
     if sys.platform != "linux":
@@ -182,15 +203,17 @@ def score_code(text: str, cases: Sequence[Mapping[str, object]], runtime_dir: st
             raise NotADirectoryError(runtime)
         if (runtime / "SHA256SUMS").read_text(encoding="utf-8") != runtime_checksums(runtime):
             raise RuntimeError("runtime files do not match SHA256SUMS")
-        # This subprocess runs only this trusted file; all candidate execution
-        # (including syntax checking) is through Wasmtime inside it.
-        # The parent owns the stdin staging directory so a wall-time kill
-        # cannot leave a private test input behind in the worker's temp files.
         with tempfile.TemporaryDirectory(prefix="routing-wasi-") as temp:
             worker = subprocess.run(
                 [
-                    sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()),
-                    "--worker", str(runtime), str(Path(temp) / "stdin"),
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-B",
+                    str(Path(__file__).resolve()),
+                    "--worker",
+                    str(runtime),
+                    str(Path(temp) / "stdin"),
                 ],
                 input=json.dumps((source, checked), ensure_ascii=False).encode("utf-8"),
                 stdout=subprocess.PIPE,
@@ -201,8 +224,6 @@ def score_code(text: str, cases: Sequence[Mapping[str, object]], runtime_dir: st
                 check=False,
             )
         if worker.returncode == -signal.SIGALRM and not worker.stdout.strip(b"."):
-            # The worker arms SIGALRM only around the candidate's WASM execution.
-            # Each dot is a comparison already completed in the trusted host.
             return CodeScore(False, True, "time_limit", len(worker.stdout), total)
         if worker.returncode != 0:
             raise RuntimeError(f"judge worker exited with status {worker.returncode}")
@@ -214,7 +235,7 @@ def score_code(text: str, cases: Sequence[Mapping[str, object]], runtime_dir: st
 
 
 class _WasiPython:
-    def __init__(self, wasm: ModuleType, runtime: Path):
+    def __init__(self, wasm: ModuleType, runtime: Path) -> None:
         self.wasm = wasm
         config = wasm.Config()
         config.consume_fuel = True
@@ -279,8 +300,8 @@ def _score_worker(source: str, cases: list[tuple[str, str]], runtime: Path, stdi
     try:
         binding = runtime / "bindings"
         if not (binding / "wasmtime/__init__.py").is_file():
-            raise RuntimeError("pinned Wasmtime bindings are missing; run stage1-judge-setup.py")
-        sys.path.insert(0, str(binding))  # Only the isolated host worker imports this native dependency.
+            raise RuntimeError("pinned Wasmtime bindings are missing; run setup-judge.py")
+        sys.path.insert(0, str(binding))
         runner = _WasiPython(importlib.import_module("wasmtime"), runtime)
         status, output = runner.run([_PROBE], "81\n", stdin_file)
         if status != "ok" or output != b"10\n":
@@ -297,22 +318,20 @@ def _score_worker(source: str, cases: list[tuple[str, str]], runtime: Path, stdi
             status, output = runner.run([source], stdin, stdin_file, candidate=True)
             if status != "ok":
                 return CodeScore(False, True, status, passed, total)
-            if not _same_output(output, expected):
+            if not same_stdout(output, expected):
                 return CodeScore(False, True, "wrong_answer", passed, total)
             passed += 1
             sys.stdout.buffer.write(b".")
             sys.stdout.buffer.flush()
         return CodeScore(True, True, "accepted", passed, total)
     except Exception as exc:
-        # Wasmtime initialization/linking and host I/O errors invalidate the
-        # measurement. Do not forward native exception messages or guest output.
         detail = str(exc) if type(exc) is RuntimeError else type(exc).__name__
         return CodeScore(False, readable, "infrastructure_error", passed, total, detail)
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 4 or sys.argv[1] != "--worker":
-        sys.exit("Use triage.stage1.judge.score_code; install with scripts/stage1-judge-setup.py.")
+        sys.exit("Use triage.judge.score_code; provision runtime with scripts/setup-judge.py.")
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     try:
         program, test_cases = json.load(sys.stdin.buffer)
@@ -320,6 +339,5 @@ if __name__ == "__main__":
         sys.exit("Invalid judge worker request.")
     result = _score_worker(program, test_cases, Path(sys.argv[2]), Path(sys.argv[3]))
     print(json.dumps(asdict(result)), flush=True)
-    # Skip interpreter teardown: a Wasmtime tokio thread can panic during it and abort
-    # the worker (SIGABRT) after the result is already written.
+    # Bypass interpreter teardown so background Wasmtime Tokio threads cannot SIGABRT after stdout flush.
     os._exit(0)
