@@ -1,29 +1,36 @@
-# Two-tier language model serving
+# Dual-resource operations research control for LLM routing and reasoning depth
 
-This is the maintained repository for the two-tier routing experiments. The earlier paper-review implementation remains available at [review-version-2026-02-09](https://github.com/leozippon/risk-aware-llm-routing/tree/review-version-2026-02-09).
+This repository implements the theoretical solver, discrete-event simulator, live vLLM evaluation runner, and Zenith cluster workflows for the revision of MSOM-2026-0277. The earlier submission snapshot is preserved at tag [review-version-2026-02-09](https://github.com/leozippon/risk-aware-llm-routing/tree/review-version-2026-02-09).
 
-Stage 0 compares answering at a fast gate, referring uncertain gate answers to a cold specialist, and sending questions straight to the specialist. The specialist has three reasoning budgets. The operational question is whether charging for the *area* under a growing KV cache changes which visits are worth making as queues build.
+## Operational problem and core results
 
-The [A100 panel and queue replay](docs/results/zenith-stage0.md) cover 1,152 measured cold responses. At 1.25 times full-depth specialist capacity the policy cut simulated P99 from 240 s to 53 s relative to static cascading. It did not beat the mean-rate policy on tail delay, and the matched-state comparison found no depth switch attributable to generated KV growth.
+An automatic LLM endpoint assigns each arriving request a model tier (fast gatekeeper or reasoning specialist), a reasoning token cap, and optionally a conditional gate-to-specialist referral. Continuous-batching engines enforce two coupled limits per tier: sequence slots \(B_j = n b_j\) and KV-cache memory \(M_j = n \mu_j\) that grows linearly as each request decodes. Because memory accumulates over service, slot demand scales with \(E[Z]\), mean KV demand scales with \(E[Z^2]\), and KV occupancy variance scales with \(E[Z^3]\).
 
-In a separate [two-A100 online check](docs/results/a100-live.md), the policies received identical 12-request arrival traces. Space-time and static cascade each returned eight correct answers; their mean live delays were 6.53 s and 9.11 s. The space-time replay's mean absolute paired timing error was 1.91 s.
+The [problem formulation](docs/problem-formulation.md) and [proofs](docs/theory-proofs.md) establish four structural and algorithmic results without black-box neural RL or trained neural routers:
 
-## Stage 1: shared memory under concurrent service
+- Finite-\(n\) fluid upper bound and moment hierarchy (T1, T5). Sample-path area conservation proves \(W \le n V^*_{\text{bound}}(\rho)\) under batch-dependent decode rates \(r_j(N)\) and prefill stalls, and proves that finite reasoning caps restore \(\sqrt{n}\) KV concentration under heavy-tailed (\(2 < \alpha < 3\)) lengths.
+- Four-phase reasoning cap and hardware kink pinning (T2, T3, Prop 10). Growing KV (\(\gamma > 0\)) creates a unique balance cap \(\bar\ell\) solving \(f(\bar\ell) = \tilde\mu/b\). On the specialist-saturated plateau between specialist and gate saturation, the optimal cap is pinned at \(\bar\ell\) across an open elasticity band, insensitive to load, delay cost, and local quality perturbations. Memory-bound compression is strictly slower than slot-bound compression, and multi-class heterogeneity can reverse both cap monotonicity and slot-vs-memory binding order.
+- Non-monotone cascading (T4). Optimal gate-to-specialist cascading rises from zero at light load as the specialist fills, then decays after gate saturation.
+- Closed-loop dual-resource Lyapunov control (Prop 6, 11, 12) and zero-ML partitions (Prop 9). An \(O(1)\)-per-arrival virtual-work primal-dual controller (`PrimalDualPolicy`) coupled with online token-rate tracking (`RateTracker`) and Bernstein third-moment risk pricing achieves an \(O(\sqrt{n})\) optimality gap and \(O(1/\sqrt{n})\) drain-time backlog without knowing arrival rates or traffic mix. Nested deterministic prompt partitions (`blind`, `geometry`, `domain`, `domain_length`) isolate the exact dual value of request information \(V^*(\mathcal P_f) - V^*(\mathcal P_c)\).
 
-The [registered comparison](docs/study-protocol-stage1.md) uses competition math and stdin/stdout programming, four reasoning budgets and up to eight active sequences per tier. Unlike Stage 0, the simulator changes decode rates as the batch changes. Removing the quadratic charge changes the routing decision only; it does not remove physical memory contention.
+## Verified A100 hardware evidence
 
-The [held-out phase diagram](docs/results/stage1-phase.svg) distinguishes queue pressure from memory exhaustion. Under the highest offered rate, the full rule reduced P99 relative to the mean-rate rule but delivered fewer correct answers within 10 seconds. Removing the quadratic memory charge alone did not produce a distinguishable net gain. See the [six-rate results and paired intervals](docs/results/stage1-replay.md).
+- [Allocator physics and live preemption](docs/results/allocator-physics.md): Measured active 16-token KV page growth on A100-80GB under vLLM 0.22.0 (`0.109375` MiB/tok on Qwen3-1.7B, `0.140625` MiB/tok on Qwen3-8B), documented up to 40% inter-run GPU speed drift across allocations (motivating online `RateTracker`), and measured live eviction rebuild at ~60 µs/tok via prefill rather than re-decode.
+- [Slot and KV-memory capacity validation](docs/results/capacity-validation.md): All 16 closed-loop `(slots, KV pool, cap)` cells on Qwen3-8B matched \(n^* = \min(B, M/f)\) within 15% and matched predicted binding resources; concurrency varied by at most 0.8% across GPUs despite 10%–16% speed variation; omitting \(E[Z^2]\) would have failed four of five 8/16-slot memory-bound cells by 14%–23%; and real vLLM left 2%–11% unused KV headroom (\(u \in [0.887, 0.982]\)).
+- [Answer elicitation and parseability audit](docs/results/answer-elicitation.md): Resolved Qwen3 BPE boundary collisions (`<answer` vs `<answer>`) on the 420-question three-domain development benchmark (`dev-final`), isolating a +43.3 pp [38.1, 48.5] specialist accuracy gain from cap 0 to 4,096 and diagnosing tight-cap code comment spillover.
 
-All Stage 1 jobs use a committed snapshot of `origin/main` on Zenith. First run `bash scripts/zenith-job.sh start -- scripts/stage1-physics.sh --staged-pairs --max-prompt-tokens 4096` to measure KV pages and decode rates. `python scripts/stage1-panel.py sources` prints the pinned source files and selection rule without opening questions. Prepare the private panel and WASI judge before the first `scripts/stage1-phase.sh` job. Run `pilot`, inspect the calibration checks, then run `dev` with the pilot checkpoint. `dev` freezes rates and control parameters. Only then run `test` against that freeze. The separate `scripts/stage1-live.sh` entry requests two A100s and reuses one held-out arrival trace across six policies at the selected load. The [project log](docs/logbook/PROJECT_LOG_2026-12-09.md) distinguishes implemented paths from completed measurements.
+## Repository layout
 
-## Reproduce Stage 0
+- `src/triage/`: nine acyclic core modules (`physics.py`, `judge.py`, `benchmark.py`, `serving.py`, `analysis.py`, `fluid.py`, `policy.py`, `simulation.py`, `live.py`).
+- `scripts/`: seven semantic CLI entry points (`setup-judge.py`, `build-benchmark.py`, `probe-physics.py`, `collect-panel.py`, `verify-capacity.py`, `compute-phase-map.py`, `run-routing.py`) plus hardened low-priority Zenith zone-5 runners (`zenith-job.sh`, `zenith-entry.sh`).
+- `tests/`: nine matching unit and integration test modules (`tests/test_*.py`).
+- `docs/`: [summary.md](docs/summary.md), [problem-formulation.md](docs/problem-formulation.md), [theory-proofs.md](docs/theory-proofs.md), [validation-protocol.md](docs/validation-protocol.md), [results/](docs/results/), and [logbook/](docs/logbook/).
 
-For CPU tests use Python 3.11 or later: `python -m pip install -e '.[data,test]'`, then `python -m pytest -q`. The tests use small fixtures; their scores are not experimental evidence.
+## Quick start
 
-On Zenith, place the pinned gate and specialist snapshots and official GSM8K parquet files on the private volume specified by `scripts/zenith-job.sh --help`. `bash scripts/zenith-job.sh --dry-run start` checks local inputs without contacting the cluster. `bash scripts/zenith-job.sh start` requests one low-priority A100 and waits for that job. It runs one model at a time, tests the decoding boundaries, collects isolated cold responses, and writes private artifacts. `responses.jsonl` contains paired outcomes; `calibration-report.json` contains calibration curves. To repeat only the policy comparison on the compute host, run `python scripts/evaluate.py "$PRIVATE_RUN/responses.jsonl" --out-dir "$PRIVATE_RUN/replay"`.
+```bash
+python3 -m pip install -e '.[data,test]'
+python3 -m pytest -q
+```
 
-For a same-hardware-type online comparison on a low-priority two-A100 allocation, use `ROUTING_ZENITH_JOB_TIMEOUT=600 bash scripts/zenith-job.sh start -- scripts/live-zenith.sh "$PRIOR_REMOTE_ARTIFACTS"`. It compares three policies on the same 12 arrivals, using the prior calibration manifest to set the rate.
-
-Stage 0 hardware validation ends with the Zenith two-A100 run. The planned L20 replication was cancelled before either local server started. No cross-hardware timing result is claimed.
-
-See the [architecture](docs/summary.md), the [study protocol](docs/study-protocol.md) for the workload, splits, objective and comparators, and [structural calculations](docs/structure.md) for the conclusions that do not require measurements. The [project log](docs/logbook/PROJECT_LOG_2026-12-09.md) distinguishes completed checks from planned experiments. Weights, per-question answers and run logs are not part of this repository.
+See [docs/validation-protocol.md](docs/validation-protocol.md) for the full V1/V2/V3 simulation and Zenith A100 execution commands. Model weights, private question labels, WASI judge binaries, and raw run logs are stored outside the repository.
