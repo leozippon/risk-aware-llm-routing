@@ -233,6 +233,13 @@ def _make_policy(
     raise ValueError(f"unknown policy: {name}")
 
 
+def _parse_replicas(raw_items: list[str]) -> list[int]:
+    out = [int(tok) for item in raw_items for tok in str(item).split(",") if tok.strip()]
+    if not out or any(n < 1 for n in out):
+        raise ValueError(f"--replicas requires positive integers, got {raw_items!r}")
+    return out
+
+
 def _summarize_requests(
     reqs: list[simulation.SimulatedRequest],
     stats: dict,
@@ -241,6 +248,7 @@ def _summarize_requests(
     slo_seconds: float,
     ci_blocks: int,
     fluid_bound_per_replica: float | None = None,
+    fluid_ub_per_arrival: float | None = None,
 ) -> dict:
     sim_sum = simulation.summarize_simulation(
         reqs,
@@ -252,6 +260,9 @@ def _summarize_requests(
     dec_arr = np.array(decision_us, dtype=float) if decision_us else np.array([0.0])
     spec_tel = (stats.get("tiers") or {}).get("specialist") or {}
     gate_tel = (stats.get("tiers") or {}).get("gate") or {}
+    ci_dict = _to_jsonable(sim_sum["net_value_ci95"])
+    ci_hw = 0.5 * (float(ci_dict["high"]) - float(ci_dict["low"]))
+    w_mean = float(sim_sum["mean_net_value"])
 
     return {
         "requests": sim_sum["n"],
@@ -262,8 +273,11 @@ def _summarize_requests(
         "cascade_assigned_share": sim_sum["cascade_assigned_share"],
         "direct_gate_share": sim_sum["direct_gate_share"],
         "direct_specialist_share": sim_sum["direct_specialist_share"],
-        "welfare_mean": sim_sum["mean_net_value"],
-        "welfare_ci": _to_jsonable(sim_sum["net_value_ci95"]),
+        "welfare_mean": w_mean,
+        "welfare_ci": ci_dict,
+        "welfare_ci_half_width": ci_hw,
+        "fluid_ub_per_arrival": fluid_ub_per_arrival,
+        "gap_to_fluid_ub": (fluid_ub_per_arrival - w_mean) if fluid_ub_per_arrival is not None else None,
         "cluster_welfare_per_second": sim_sum["cluster_welfare_per_second"],
         "per_replica_welfare_per_second": sim_sum["per_replica_welfare_per_second"],
         "fluid_cluster_bound": sim_sum.get("fluid_cluster_bound"),
@@ -317,25 +331,33 @@ def _to_live_events(events: list[tuple[float, dict]]) -> list[tuple[float, bench
 
 
 def _render_markdown(report: dict) -> str:
+    parts = report.get("partitions") or [report["partition"]]
+    part_label = ", ".join(parts)
     lines = [f"# V3 Routing Policy Benchmark (`mode={report['mode']}`)", ""]
     lines.append(
-        f"- Split: `{report['split']}` | Partition: `{report['partition']}` | "
-        f"Gate cap: `{report['gate_max_cap']}` | Specialist slots: `{report['specialist_slots']}` | "
-        f"Pool fraction: `{report['pool_fraction']}` | Delay cost `c={report['delay_cost']}` | SLO: `{report['slo_seconds']}s`"
+        f"- Train split: `{report.get('train_split', report['split'])}` -> Eval split: `{report['split']}` | "
+        f"Partitions: `{part_label}` | Gate cap: `{report['gate_max_cap']}` | "
+        f"Specialist slots: `{report['specialist_slots']}` | Pool fraction: `{report['pool_fraction']}` | "
+        f"Delay cost `c={report['delay_cost']}` | Fallback `v0={report['fallback_value']}` | SLO: `{report['slo_seconds']}s`"
     )
     lines.append("")
     lines.append(
-        "| Regime | Replicas | Policy | Welfare | Trace UB | Acc | Mean Lat (s) | P95 (s) | P99 (s) | CVaR95 (s) | Preempt | Decline | On-Time Acc | Goodput/s | Dec (us) |"
+        "| Partition | Regime | Replicas | Policy | Welfare (95% CI) | Fluid UB | Trace UB | Acc | Mean Lat (s) | P95 (s) | P99 (s) | CVaR95 (s) | Preempt | Decline | On-Time Acc | Goodput/s | Dec (us) |"
     )
-    lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for cell in report["cells"]:
         if "policies" not in cell:
             continue
+        p_cell = cell.get("partition", report["partition"])
+        f_ub = cell.get("fluid_ub_per_arrival")
+        f_ub_s = f"{f_ub:.4f}" if isinstance(f_ub, (int, float)) else "n/a"
         ub = cell.get("clairvoyant_per_arrival_net_value")
         ub_s = f"{ub:.4f}" if isinstance(ub, (int, float)) else "n/a"
         for pname, m in cell["policies"].items():
+            hw = m.get("welfare_ci_half_width")
+            w_s = f"{m['welfare_mean']:+.4f} ± {hw:.4f}" if isinstance(hw, (int, float)) else f"{m['welfare_mean']:+.4f}"
             lines.append(
-                f"| {cell['regime']} | {cell['replicas']} | `{pname}` | {m['welfare_mean']:.4f} | {ub_s} | "
+                f"| `{p_cell}` | {cell['regime']} | {cell['replicas']} | `{pname}` | {w_s} | {f_ub_s} | {ub_s} | "
                 f"{m['accuracy_mean']:.3f} | {m['delay_mean_s']:.2f} | {m['delay_p95_s']:.2f} | "
                 f"{m['delay_p99_s']:.2f} | {m['delay_cvar95_s']:.2f} | {m['kv_preemptions']} | "
                 f"{100.0 * m['decline_share']:.1f}% | {m['on_time_correct_share']:.3f} | "
@@ -365,6 +387,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--split", choices=benchmark.SPLITS, default="dev", help="evaluation split")
     parser.add_argument("--train-split", choices=benchmark.SPLITS, default=None, help="calibration split (defaults to --split)")
     parser.add_argument("--partition", choices=benchmark.PARTITION_SCHEMES, default="geometry")
+    parser.add_argument(
+        "--partitions",
+        nargs="+",
+        choices=benchmark.PARTITION_SCHEMES,
+        default=None,
+        help="optional list of partitions to sweep in one run (overrides --partition)",
+    )
     parser.add_argument("--gate-max-cap", default="0", help="fast-gate cap (default: 0) or 'none' for unrestricted")
     parser.add_argument("--gate-slots", type=int, default=None)
     parser.add_argument("--specialist-slots", type=int, default=8)
@@ -378,11 +407,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--resolve-interval", type=float, default=None, help="optional periodic LP re-solve interval (s) for two-price")
     parser.add_argument("--primal-dual-warm-start", action="store_true", help="warm-start PrimalDualPolicy at fluid prices (default: prior-free)")
     parser.add_argument("--referral-thresholds", type=float, nargs="+", default=[0.3, 0.5, 0.7])
-    parser.add_argument("--replicas", type=int, nargs="+", default=[1])
-    parser.add_argument("--loads", type=float, nargs="+", default=[0.15, 0.35, 0.65], help="stationary arrival rates per replica (req/s)")
+    parser.add_argument("--replicas", nargs="+", default=["1"], help="replica counts (space or comma separated, e.g. 1 4 16 64 or 1,2,4,8,16,32,64)")
+    parser.add_argument("--loads", type=float, nargs="*", default=[0.15, 0.35, 0.65], help="stationary arrival rates per replica (pass empty --loads with --burst-schedule for burst-only)")
     parser.add_argument("--burst-schedule", default=None, help="non-stationary burst schedule 'r1:d1,r2:d2,...' per replica")
     parser.add_argument("--include-burst", action="store_true", help="include a default 3-stage light -> 2.5x overload -> recovery burst cell")
     parser.add_argument("--requests", type=int, default=512, help="arrivals per stationary cell per replica")
+    parser.add_argument("--min-requests", type=int, default=0, help="minimum total cluster arrivals per stationary cell across all replica counts")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--ci-blocks", type=int, default=20)
     parser.add_argument("--policies", nargs="+", choices=SUPPORTED_POLICIES, default=list(DEFAULT_POLICIES))
@@ -400,6 +430,13 @@ def main(argv: list[str] | None = None) -> None:
     os.umask(0o077)
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda s, _: (_ for _ in ()).throw(SystemExit(128 + s)))
+
+    replicas_list = _parse_replicas(args.replicas)
+    partitions_list = list(args.partitions) if args.partitions else [args.partition]
+    if args.mode == "live" and len(partitions_list) > 1:
+        parser.error("--mode live supports a single --partition per server invocation")
+    if not args.loads and not args.burst_schedule and not args.include_burst:
+        parser.error("at least one stationary --loads value, --burst-schedule, or --include-burst is required")
 
     gate_max_cap = None if args.gate_max_cap.lower() in ("none", "unrestricted", "all") else int(args.gate_max_cap)
     panel_dir = args.panel_dir.expanduser().resolve()
@@ -424,60 +461,62 @@ def main(argv: list[str] | None = None) -> None:
         gate_pool_fraction=args.gate_pool_fraction,
         specialist_pool_fraction=args.pool_fraction,
     )
-    part_spec = benchmark.fit_partition(args.partition, train_rows)
-    paired_rows = analysis.pair_panel_rows(rows, questions=qmap, partition=part_spec)
     taus = tuple(args.referral_thresholds)
 
-    train_summary = analysis.summarize_panel(
-        train_rows,
-        questions=train_qmap,
-        partition=part_spec,
-        tiers=tiers,
-        referral_thresholds=taus,
-    )
-    eval_summary = (
-        train_summary
-        if (train_panel_run == eval_panel_run and train_split == args.split)
-        else analysis.summarize_panel(
-            rows,
-            questions=qmap,
-            partition=part_spec,
+    def build_for_partition(part_name: str):
+        p_spec = benchmark.fit_partition(part_name, train_rows)
+        p_rows = analysis.pair_panel_rows(rows, questions=qmap, partition=p_spec)
+        tr_sum = analysis.summarize_panel(
+            train_rows,
+            questions=train_qmap,
+            partition=p_spec,
             tiers=tiers,
             referral_thresholds=taus,
         )
-    )
-    inst = fluid.build_instance(
-        train_summary,
-        tiers,
-        gate_max_cap=gate_max_cap,
-        referral_thresholds=taus,
-        bound_mode=False,
-        delay_cost=args.delay_cost,
-        fallback_value=args.fallback_value,
-        serial_prefill_stall=not args.no_prefill_stall,
-    )
-    bound_inst = fluid.build_instance(
-        eval_summary,
-        tiers,
-        gate_max_cap=gate_max_cap,
-        referral_thresholds=taus,
-        bound_mode=True,
-        delay_cost=args.delay_cost,
-        fallback_value=args.fallback_value,
-        serial_prefill_stall=not args.no_prefill_stall,
-    )
-    inst_bounds = fluid.boundaries(inst)
+        ev_sum = (
+            tr_sum
+            if (train_panel_run == eval_panel_run and train_split == args.split)
+            else analysis.summarize_panel(
+                rows,
+                questions=qmap,
+                partition=p_spec,
+                tiers=tiers,
+                referral_thresholds=taus,
+            )
+        )
+        tr_inst = fluid.build_instance(
+            tr_sum,
+            tiers,
+            gate_max_cap=gate_max_cap,
+            referral_thresholds=taus,
+            bound_mode=False,
+            delay_cost=args.delay_cost,
+            fallback_value=args.fallback_value,
+            serial_prefill_stall=not args.no_prefill_stall,
+        )
+        ev_bnd = fluid.build_instance(
+            ev_sum,
+            tiers,
+            gate_max_cap=gate_max_cap,
+            referral_thresholds=taus,
+            bound_mode=True,
+            delay_cost=args.delay_cost,
+            fallback_value=args.fallback_value,
+            serial_prefill_stall=not args.no_prefill_stall,
+        )
+        return p_spec, p_rows, tr_inst, ev_bnd
 
     regimes: list[tuple[str, float, list[tuple[float, float]] | None]] = [
-        (f"stationary-{rho:g}", rho, None) for rho in args.loads
+        (f"stationary-{rho:g}", rho, None) for rho in (args.loads or [])
     ]
     burst_raw = args.burst_schedule
     if burst_raw is None and args.include_burst:
         base_rate = max(args.loads) if args.loads else 0.40
         r_light = round(max(0.04, 0.40 * base_rate), 4)
         r_spike = round(max(0.20, 2.50 * base_rate), 4)
-        dur_light = round(max(10.0, 0.25 * args.requests / r_light), 1)
-        dur_spike = round(max(10.0, 0.50 * args.requests / r_spike), 1)
+        ref_reqs = max(args.min_requests, args.requests)
+        dur_light = round(max(10.0, 0.25 * ref_reqs / r_light), 1)
+        dur_spike = round(max(10.0, 0.50 * ref_reqs / r_spike), 1)
         burst_raw = f"{r_light}:{dur_light},{r_spike}:{dur_spike},{r_light}:{dur_light}"
     if burst_raw:
         sched = _parse_burst_schedule(burst_raw)
@@ -486,72 +525,88 @@ def main(argv: list[str] | None = None) -> None:
 
     speed_scales = (float(args.speed_scales[0]), float(args.speed_scales[1]))
     cells = []
+    boundaries_by_partition: dict[str, dict] = {}
 
     if args.mode == "sim":
-        for n_rep in args.replicas:
-            for regime_name, rho, sched in regimes:
-                if sched is None:
-                    events = simulation.poisson_events(paired_rows, rho * n_rep, args.requests * n_rep, args.seed)
-                else:
-                    # nonstationary_events expects (duration_seconds, rate_per_second) tuples!
-                    scaled_sched = [(d, r * n_rep) for r, d in sched]
-                    events = simulation.nonstationary_events(paired_rows, scaled_sched, args.seed)
-                ub_info = policy.clairvoyant_upper_bound(
-                    events,
-                    tiers,
-                    replicas=n_rep,
-                    gate_max_cap=gate_max_cap,
-                    referral_thresholds=taus,
-                    bound_mode=True,
-                    delay_cost=args.delay_cost,
-                    fallback_value=args.fallback_value,
-                )
-                fluid_bound_per_rep = fluid.solve(bound_inst, rho).value if sched is None else None
-                pol_results = {}
-                for pname in args.policies:
-                    inner = _make_policy(
-                        pname,
-                        inst,
-                        part_spec,
-                        load=rho,
-                        replicas=n_rep,
-                        seed=args.seed,
-                        z_margin=args.z_margin,
-                        v_scale=args.v_scale,
-                        warm_start=args.primal_dual_warm_start,
-                        resolve_interval=args.resolve_interval,
-                    )
-                    timed = _TimedPolicy(inner, label=pname)
-                    reqs, stats = simulation.simulate_cluster(
+        for part_name in partitions_list:
+            part_spec, paired_rows, inst, bound_inst = build_for_partition(part_name)
+            boundaries_by_partition[part_name] = _to_jsonable(fluid.phase_map(inst, [])["boundaries"])
+            for n_rep in replicas_list:
+                for regime_name, rho, sched in regimes:
+                    if sched is None:
+                        req_count = max(args.min_requests, args.requests * n_rep)
+                        events = simulation.poisson_events(paired_rows, rho * n_rep, req_count, args.seed)
+                    else:
+                        # nonstationary_events expects (duration_seconds, rate_per_second) tuples!
+                        scaled_sched = [(d, r * n_rep) for r, d in sched]
+                        events = simulation.nonstationary_events(paired_rows, scaled_sched, args.seed)
+                    ub_info = policy.clairvoyant_upper_bound(
                         events,
                         tiers,
-                        timed,
                         replicas=n_rep,
+                        gate_max_cap=gate_max_cap,
+                        referral_thresholds=taus,
+                        bound_mode=True,
                         delay_cost=args.delay_cost,
                         fallback_value=args.fallback_value,
-                        serial_prefill_stall=not args.no_prefill_stall,
-                        speed_scales=speed_scales,
                     )
-                    pol_results[pname] = _summarize_requests(
-                        reqs,
-                        stats,
-                        timed.decision_us,
-                        slo_seconds=args.slo_seconds,
-                        ci_blocks=args.ci_blocks,
-                        fluid_bound_per_replica=fluid_bound_per_rep,
+                    fluid_bound_per_rep = fluid.solve(bound_inst, rho).value if sched is None else None
+                    fluid_ub_per_arr = (
+                        (fluid_bound_per_rep / rho) if (fluid_bound_per_rep is not None and rho > 0) else None
                     )
-                cells.append(
-                    {
-                        "regime": regime_name,
-                        "load_per_replica": rho,
-                        "replicas": n_rep,
-                        "clairvoyant_per_arrival_net_value": ub_info["per_arrival_net_value"],
-                        "clairvoyant_upper_bound": _to_jsonable(ub_info),
-                        "fluid_bound_per_replica": fluid_bound_per_rep,
-                        "policies": pol_results,
-                    }
-                )
+                    pol_results = {}
+                    for pname in args.policies:
+                        inner = _make_policy(
+                            pname,
+                            inst,
+                            part_spec,
+                            load=rho,
+                            replicas=n_rep,
+                            seed=args.seed,
+                            z_margin=args.z_margin,
+                            v_scale=args.v_scale,
+                            warm_start=args.primal_dual_warm_start,
+                            resolve_interval=args.resolve_interval,
+                        )
+                        timed = _TimedPolicy(inner, label=pname)
+                        reqs, stats = simulation.simulate_cluster(
+                            events,
+                            tiers,
+                            timed,
+                            replicas=n_rep,
+                            delay_cost=args.delay_cost,
+                            fallback_value=args.fallback_value,
+                            serial_prefill_stall=not args.no_prefill_stall,
+                            speed_scales=speed_scales,
+                        )
+                        pol_results[pname] = _summarize_requests(
+                            reqs,
+                            stats,
+                            timed.decision_us,
+                            slo_seconds=args.slo_seconds,
+                            ci_blocks=args.ci_blocks,
+                            fluid_bound_per_replica=fluid_bound_per_rep,
+                            fluid_ub_per_arrival=fluid_ub_per_arr,
+                        )
+                    cells.append(
+                        {
+                            "partition": part_name,
+                            "regime": regime_name,
+                            "load_per_replica": rho,
+                            "replicas": n_rep,
+                            "requests": len(events),
+                            "speed_scales": list(speed_scales),
+                            "clairvoyant_per_arrival_net_value": ub_info["per_arrival_net_value"],
+                            "clairvoyant_upper_bound": _to_jsonable(ub_info),
+                            "fluid_bound_per_replica": fluid_bound_per_rep,
+                            "fluid_ub_per_arrival": fluid_ub_per_arr,
+                            "policies": pol_results,
+                        }
+                    )
     else:
+        part_name = partitions_list[0]
+        part_spec, paired_rows, inst, bound_inst = build_for_partition(part_name)
+        boundaries_by_partition[part_name] = _to_jsonable(fluid.phase_map(inst, [])["boundaries"])
         out_dir = Path(os.environ.get("ROUTING_RUN_DIR", ".")).expanduser().resolve()
         out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         ports = (args.gate_port, args.specialist_port)
@@ -593,7 +648,8 @@ def main(argv: list[str] | None = None) -> None:
         with serving.managed_servers(specs) as (clients, check_alive):
             for regime_name, rho, sched in regimes:
                 if sched is None:
-                    events = simulation.poisson_events(paired_rows, rho, args.requests, args.seed)
+                    req_count = max(args.min_requests, args.requests)
+                    events = simulation.poisson_events(paired_rows, rho, req_count, args.seed)
                 else:
                     scaled_sched = [(d, r) for r, d in sched]
                     events = simulation.nonstationary_events(paired_rows, scaled_sched, args.seed)
@@ -667,8 +723,16 @@ def main(argv: list[str] | None = None) -> None:
                         blocks=args.ci_blocks,
                     )
                     obs = cmp["observed"] or {}
+                    obs_ci = obs.get("net_value_ci95") or {}
+                    obs_hw = (
+                        0.5 * (float(obs_ci["high"]) - float(obs_ci["low"]))
+                        if ("high" in obs_ci and "low" in obs_ci)
+                        else None
+                    )
                     pol_results[pname] = {
                         "welfare_mean": obs.get("mean_net_value", 0.0),
+                        "welfare_ci": _to_jsonable(obs_ci) if obs_ci else None,
+                        "welfare_ci_half_width": obs_hw,
                         "accuracy_mean": obs.get("mean_quality", 0.0),
                         "delay_mean_s": obs.get("mean_delay_seconds", 0.0),
                         "delay_p95_s": obs.get("p95_delay_seconds", 0.0),
@@ -683,13 +747,21 @@ def main(argv: list[str] | None = None) -> None:
                         "live_measurement": _to_jsonable(live_res),
                         "sim_comparison": _to_jsonable(cmp),
                     }
+                fluid_bound_per_rep = fluid.solve(bound_inst, rho).value if sched is None else None
+                fluid_ub_per_arr = (
+                    (fluid_bound_per_rep / rho) if (fluid_bound_per_rep is not None and rho > 0) else None
+                )
                 cells.append(
                     {
+                        "partition": part_name,
                         "regime": regime_name,
                         "load_per_replica": rho,
                         "replicas": 1,
+                        "requests": len(events),
                         "clairvoyant_per_arrival_net_value": ub_info["per_arrival_net_value"],
                         "clairvoyant_upper_bound": _to_jsonable(ub_info),
+                        "fluid_bound_per_replica": fluid_bound_per_rep,
+                        "fluid_ub_per_arrival": fluid_ub_per_arr,
                         "policies": pol_results,
                     }
                 )
@@ -699,12 +771,14 @@ def main(argv: list[str] | None = None) -> None:
         "mode": args.mode,
         "train_split": train_split,
         "split": args.split,
-        "partition": args.partition,
+        "partition": partitions_list[0],
+        "partitions": partitions_list,
         "gate_max_cap": gate_max_cap,
         "specialist_slots": args.specialist_slots,
         "pool_fraction": args.pool_fraction,
         "gate_pool_fraction": args.gate_pool_fraction,
-        "boundaries": _to_jsonable(fluid.phase_map(inst, [])["boundaries"]),
+        "boundaries": boundaries_by_partition[partitions_list[0]],
+        "boundaries_by_partition": boundaries_by_partition,
         "delay_cost": args.delay_cost,
         "fallback_value": args.fallback_value,
         "slo_seconds": args.slo_seconds,

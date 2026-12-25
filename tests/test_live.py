@@ -521,10 +521,20 @@ def test_cli_entrypoints_end_to_end_on_synthetic_artifacts(tmp_path: Path) -> No
             str(panel_dir),
             "--physics",
             str(physics_path),
+            "--partitions",
+            "blind",
+            "geometry",
+            "--replicas",
+            "1,2",
             "--loads",
             "0.2",
             "--requests",
+            "12",
+            "--min-requests",
             "20",
+            "--speed-scales",
+            "1.0",
+            "0.6",
             "--policies",
             "primal-dual",
             "two-price",
@@ -533,7 +543,10 @@ def test_cli_entrypoints_end_to_end_on_synthetic_artifacts(tmp_path: Path) -> No
         ]
     )
     v3_oos = json.loads(v3_oos_out.read_text(encoding="utf-8"))
-    assert v3_oos["train_split"] == "dev" and v3_oos["split"] == "heldout" and len(v3_oos["cells"]) == 1
+    assert v3_oos["train_split"] == "dev" and v3_oos["split"] == "heldout"
+    assert v3_oos["partitions"] == ["blind", "geometry"] and len(v3_oos["cells"]) == 4
+    assert [c["requests"] for c in v3_oos["cells"][:2]] == [20, 24]
+    assert v3_oos["cells"][0]["policies"]["two-price"]["gap_to_fluid_ub"] is not None
 
 
 def test_verify_capacity_live_accepts_question_dataclasses_and_zenith_job_omits_mount_flags(tmp_path, monkeypatch):

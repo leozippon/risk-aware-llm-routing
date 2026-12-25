@@ -92,11 +92,29 @@ python3 scripts/compute-phase-map.py --gate-max-cap 0 --partitions blind geometr
     --panel-dir ~/.local/state/routing/stage2/panel \
     --physics ~/.local/state/routing/zenith/stage1-20261209T165137Z-jr0MRRkFog/artifacts/physics.json
 
-# 5. V3 multi-replica simulation and live two-A100 policy benchmarks
-python3 scripts/run-routing.py --mode sim --replicas 1 4 16 64 --include-burst \
-    --panel-run ~/.local/state/routing/stage2/dev-final \
-    --physics ~/.local/state/routing/zenith/stage1-20261209T165137Z-jr0MRRkFog/artifacts/physics.json
-scripts/zenith-job.sh start --gpus 2 -- scripts/run-routing.py --mode live --include-burst \
-    --panel-run /personal_fast_storage/routing/runs/HELDOUT_RUN/artifacts \
-    --physics /personal_fast_storage/routing/runs/PHYSICS_RUN/artifacts/physics.json
+# 5. V3 multi-replica out-of-sample simulation and live two-A100 policy benchmarks
+python3 scripts/run-routing.py --mode sim \
+    --train-panel-run ~/.local/state/routing/stage2/dev-final --train-split dev \
+    --panel-run ~/.local/state/routing/stage2/heldout-final --split heldout \
+    --panel-dir ~/.local/state/routing/stage2/panel \
+    --physics ~/.local/state/routing/zenith/stage1-20261209T165137Z-jr0MRRkFog/artifacts/physics.json \
+    --capacity ~/.local/state/routing/zenith/stage1-20261221T165543Z-NdzBZrgwkr/artifacts/aggregate.json \
+    --specialist-slots 16 --pool-fraction 0.5 --replicas 1,2,4,8,16,32,64 \
+    --loads 0.25 --requests 100 --min-requests 1000 \
+    --delay-cost 0.005 --fallback-value 0.20 --z-margin 1.645 --v-scale 4.0 --seed 42
+scripts/zenith-job.sh start --gpus 2 -- scripts/run-routing.py --mode live \
+    --train-panel-run /personal_fast_storage/routing/dev-final --train-split dev \
+    --panel-run /personal_fast_storage/routing/heldout-final --split heldout \
+    --physics /personal_fast_storage/routing-stage1/runs/stage1-20261209T165137Z-jr0MRRkFog/artifacts/physics.json \
+    --capacity /personal_fast_storage/routing-stage1/runs/stage1-20261221T165543Z-NdzBZrgwkr/artifacts/aggregate.json \
+    --specialist-slots 24 --pool-fraction 0.75 --loads 0.375 \
+    --burst-schedule 0.27:160,1.6875:50,0.27:160 --requests 160
 ```
+
+## Completed empirical outcomes
+
+All protocol stages above have been executed and audited on Zenith A100-80GB hardware and out-of-sample `heldout-final` data:
+
+- Benchmark panel and V1 ([answer-elicitation.md](results/answer-elicitation.md), [capacity-validation.md](results/capacity-validation.md)): `heldout-final` (5,040 visits) passed fast-gate parseability (`4.83% < 5.0%`) and specialist reasoning gain (`+40.24` pp `[+35.10, +45.38]`); live open-loop A100 runs verified \(\lambda F\) mean KV within 0.2%–4.9% and \(\lambda F_2\) variance within 2.2%–22.9% on unsaturated cells (12/12 supported in 2,000-arrival DES).
+- V2 phase diagram and Proposition 9 ([phase-diagram.md](results/phase-diagram.md)): fast-gate expanded \(\rho_g\) by 77.2x (`dev`) and 73.7x (`heldout`), verified dimensionless \(M/B\) balance-cap pinning within 1 token, and confirmed zero-ML `geometry` matches oracle `domain_length` to five decimal places.
+- V3 live two-A100 and multi-replica scaling ([policy-benchmark.md](results/policy-benchmark.md)): 14 live two-A100 out-of-sample cells (`2,240` arrivals, zero censored) confirmed 6.8x–7.3x SLO goodput gains over `slot-only` (\(\kappa = 0\)), zero live preemptions for `primal-dual` under a 6.25x burst, `<300` µs decision latency, live-vs-DES fidelity down to `0.0006`, and \(n = 1..64\) multi-replica convergence to 92.7% of the Theorem 1 fluid upper bound.
