@@ -894,6 +894,7 @@ def clairvoyant_upper_bound(
     *,
     replicas: int = 1,
     gate_max_cap: int | None = 0,
+    specialist_max_cap: int | None = None,
     referral_thresholds: Sequence[float] = (0.5,),
     bound_mode: bool = True,
     delay_cost: float = 0.0,
@@ -953,7 +954,23 @@ def clairvoyant_upper_bound(
         )
         if gate_max_cap is not None:
             gate_arms = {c: v for c, v in gate_arms.items() if c <= gate_max_cap}
+        gate_arms = {
+            c: v
+            for c, v in gate_arms.items()
+            if tiers[GATE].reserved_mib(int(v["prompt_tokens"]), int(v.get("completion_tokens", v.get("tokens"))))
+            <= tiers[GATE].capacity_mib * (1.0 + 1e-12)
+        }
         spec_arms = {int(k): v for k, v in row["specialist"].items()}
+        if specialist_max_cap is not None:
+            spec_arms = {c: v for c, v in spec_arms.items() if c <= specialist_max_cap}
+        spec_arms = {
+            c: v
+            for c, v in spec_arms.items()
+            if tiers[SPECIALIST].reserved_mib(
+                int(v["prompt_tokens"]), int(v.get("completion_tokens", v.get("tokens")))
+            )
+            <= tiers[SPECIALIST].capacity_mib * (1.0 + 1e-12)
+        }
 
         gate_fp: dict[int, tuple[float, float, float, float, float, VisitMoments, Mapping[str, Any]]] = {}
         for c, obs in sorted(gate_arms.items()):

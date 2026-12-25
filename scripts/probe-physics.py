@@ -73,8 +73,9 @@ def _engine_args(max_model_len: int, kv_bytes: int, max_num_seqs: int) -> list[s
         "--max-num-seqs", str(max_num_seqs),
         "--kv-cache-memory-bytes", str(kv_bytes),
         "--no-enable-prefix-caching",
+        "--no-async-scheduling",
         "--enforce-eager",
-        "--disable-log-requests",
+        "--no-enable-log-requests",
     ]
 
 
@@ -95,8 +96,8 @@ async def _serve_tier(session, dest: Path, weights: Path, served_name: str, extr
     ]
     env = {
         **os.environ,
-        "ROUTING_ALLOCATOR_TRACE": str(trace_path),
-        "STAGE1_ALLOCATOR_TRACE": str(trace_path),
+        ph.ALLOCATOR_TRACE_ENV: str(trace_path),
+        ph.LEGACY_ALLOCATOR_TRACE_ENV: str(trace_path),
         "VLLM_USE_V2_MODEL_RUNNER": "0",
         "VLLM_HOST_IP": serving.HOST,
         "HF_HUB_OFFLINE": "1",

@@ -353,19 +353,15 @@ def trace_load_path(instance: Instance, *, tol: float = 1e-8) -> list[PathSegmen
     def refine(lo: float, hi: float, depth: int = 0) -> None:
         sol_l, sol_r = get_sol(lo), get_sol(hi)
         tl, tr = slope(sol_l), slope(sol_r)
-        gap = (sol_l.value + tl * (hi - lo)) - sol_r.value
+        gap_l = (sol_l.value + tl * (hi - lo)) - sol_r.value
+        gap_r = (sol_r.value - tr * (hi - lo)) - sol_l.value
         if depth >= 22 or hi - lo <= tol * max(1.0, hi):
             raw_segments.append((lo, hi))
             return
-        if gap <= tol * max(1.0, sol_r.value) and abs(tl - tr) <= tol:
-            # Value slope is constant; check midpoint once in case degenerate basis support shifts.
-            if support(sol_l) != support(sol_r) and depth < 12:
-                mid = 0.5 * (lo + hi)
-                sol_m = get_sol(mid)
-                if support(sol_m) != support(sol_l) and support(sol_m) != support(sol_r):
-                    refine(lo, mid, depth + 1)
-                    refine(mid, hi, depth + 1)
-                    return
+        scale_v = tol * max(1.0, sol_r.value)
+        if gap_l <= scale_v or gap_r <= scale_v:
+            # By concavity of V*(rho), zero tangent gap from either endpoint proves V* is affine on [lo, hi],
+            # even when an endpoint sits on a kink and returns the adjacent segment's dual supergradient.
             raw_segments.append((lo, hi))
             return
         if tl - tr > 1e-12:
@@ -801,6 +797,7 @@ def build_instance(
     classes: Sequence[str] | None = None,
     mix: Mapping[str, float] | None = None,
     gate_max_cap: int | None = 0,
+    specialist_max_cap: int | None = None,
     referral_thresholds: Sequence[float] | None = None,
     bound_mode: bool = False,
     delay_cost: float = 0.0,
@@ -849,6 +846,25 @@ def build_instance(
         tiers[SPECIALIST].effective_memory_mib(bound_mode),
     )
 
+    # Exclude any cap whose single-sequence peak KV footprint exceeds an empty replica's physical pool.
+    feasible_caps: list[set[int]] = [set(), set()]
+    for j, tier_name in enumerate(TIERS):
+        tier_cells = summary["tiers"][tier_name]
+        check_scopes = set(cls_list) | ({"all"} if "all" in tier_cells else set())
+        all_caps = sorted({int(k) for sc in check_scopes for k in tier_cells[sc]["accuracy"]})
+        for cap_val in all_caps:
+            cap_str = str(cap_val)
+            fits_pool = True
+            for sc in check_scopes:
+                m_entry = (tier_cells[sc].get("moments") or {}).get(cap_str)
+                if m_entry is not None:
+                    vm_chk = _moments_to_primitives(m_entry, tiers[j])
+                    if vm_chk.max_mib > tiers[j].capacity_mib * (1.0 + 1e-12):
+                        fits_pool = False
+                        break
+            if fits_pool:
+                feasible_caps[j].add(cap_val)
+
     actions: list[Action] = []
     for cls in cls_list:
         gate_direct: dict[int, tuple[float, float, float, float, float, VisitMoments]] = {}
@@ -856,11 +872,15 @@ def build_instance(
 
         for j, tier_name in enumerate(TIERS):
             cell = summary["tiers"][tier_name][cls]
-            caps = sorted(int(k) for k in cell["accuracy"])
+            caps = [c for c in sorted(int(k) for k in cell["accuracy"]) if c in feasible_caps[j]]
             if j == GATE and gate_max_cap is not None:
                 caps = [c for c in caps if c <= gate_max_cap]
-                if not caps:
-                    raise ValueError(f"gate_max_cap={gate_max_cap} excluded every gate cap for class {cls!r}")
+            if j == SPECIALIST and specialist_max_cap is not None:
+                caps = [c for c in caps if c <= specialist_max_cap]
+            if not caps:
+                raise ValueError(
+                    f"no physically feasible {tier_name} caps fit pool {tiers[j].capacity_mib:.1f} MiB for class {cls!r}"
+                )
             raw_acc = [_number(cell["accuracy"][str(c)]["mean"], f"{tier_name}/{cls} acc@{c}", 0.0, 1.0) for c in caps]
             weights = [int(cell["accuracy"][str(c)]["n"]) for c in caps]
             iso_quality = isotonic(raw_acc, weights)

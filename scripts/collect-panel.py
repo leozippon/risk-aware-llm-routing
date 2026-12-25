@@ -108,62 +108,32 @@ def _resume_prior_cells(
 
 @contextmanager
 def _managed_vllm(dest: Path, tier: str, weights: Path, prompt: serving.Prompt, startup: float, workers: int):
-    serving.check_port(PORT)
-    cmd = [
-        sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", str(weights),
-        "--host", serving.HOST,
-        "--port", str(PORT),
-        "--served-model-name", f"panel-{tier}",
-        "--dtype", "bfloat16",
-        "--kv-cache-dtype", "auto",
-        "--tensor-parallel-size", "1",
-        "--max-model-len", "12288",
-        "--max-num-seqs", str(workers),
-        "--gpu-memory-utilization", "0.9",
-        "--no-enable-prefix-caching",
-        "--safetensors-load-strategy", "prefetch",
-        "--disable-log-requests",
-    ]
-    env = {
-        **os.environ,
-        "VLLM_USE_V2_MODEL_RUNNER": "0",
-        "VLLM_ENGINE_READY_TIMEOUT_S": str(math.ceil(startup)),
-        "VLLM_HOST_IP": serving.HOST,
-        "HF_HUB_OFFLINE": "1",
-        "TRANSFORMERS_OFFLINE": "1",
-        "PYTHONPATH": str(ROOT / "src"),
-    }
     log_path = dest / f"{tier}.server.log"
-    with log_path.open("w", encoding="utf-8") as log:
-        proc = subprocess.Popen(cmd, cwd=dest, env=env, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-    try:
-        import urllib.request
-
-        deadline = monotonic() + startup
-        while True:
-            if proc.poll() is not None:
-                raise RuntimeError(f"{tier} vLLM exited ({proc.returncode}); see {log_path}")
-            try:
-                with urllib.request.urlopen(f"http://{serving.HOST}:{PORT}/health", timeout=2) as resp:
-                    if resp.status == 200:
-                        break
-            except OSError:
-                pass
-            if monotonic() >= deadline:
-                raise TimeoutError(f"{tier} vLLM did not become ready within {startup}s")
-            sleep(0.5)
-        client = serving.Client(f"http://{serving.HOST}:{PORT}", weights, tier, prompt)
-        _write_json(dest / f"{tier}.serving.json", {"command": cmd, "tier": tier, "weights": str(weights)})
-        yield client
-    finally:
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                break
-            if sig == signal.SIGTERM:
-                sleep(3)
-        proc.wait(timeout=15)
+    log_path.unlink(missing_ok=True)
+    spec = {
+        "tier": tier,
+        "weights": weights,
+        "port": PORT,
+        "device": os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0],
+        "log_path": log_path,
+        "max_model_len": serving.MAX_MODEL_LEN,
+        "max_num_seqs": workers,
+        "prompt": prompt,
+        "extra_env": {"PYTHONPATH": str(ROOT / "src")},
+    }
+    _write_json(
+        dest / f"{tier}.serving.json",
+        {
+            "tier": tier,
+            "weights": str(weights),
+            "port": PORT,
+            "max_model_len": serving.MAX_MODEL_LEN,
+            "max_num_seqs": workers,
+            "engine_args": serving.engine_args(max_model_len=serving.MAX_MODEL_LEN, max_num_seqs=workers),
+        },
+    )
+    with serving.managed_servers([spec], startup_timeout=startup) as (clients, _check_alive):
+        yield clients[0]
 
 
 def _collect_tier(client: serving.Client, questions: list[dict], cells: list[tuple[str, int, str]], dest: Path, workers: int) -> None:

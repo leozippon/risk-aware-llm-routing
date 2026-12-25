@@ -247,3 +247,23 @@ def test_proposition_9_partition_refinement_monotonicity_and_fast_gate_default()
 
     pm = phase_map(instances["domain"], loads=[1.0, 4.0])
     assert len(pm["loads"]) == 2 and len(pm["segments"]) >= 1
+
+    # Single-sequence KV pool feasibility guard: shrinking specialist pool below cap=4096's peak KV
+    # automatically excludes cap=4096 server-wide while retaining feasible shallower caps.
+    gate_small, spec_base = _two_tier_physics()
+    tight_spec = TierPhysics(
+        name="specialist",
+        gamma=spec_base.gamma,
+        capacity_mib=480.0,
+        setup_seconds=spec_base.setup_seconds,
+        prefill_rate=spec_base.prefill_rate,
+        fixed_mib=0.0,
+        block_tokens=16,
+        max_num_seqs=16,
+        rate_law=spec_base.rate_law,
+        memory_factor=0.95,
+    )
+    tight_summary = summarize_panel(rows, questions=questions, partition="geometry", tiers=(gate_small, tight_spec))
+    tight_inst = build_instance(tight_summary, (gate_small, tight_spec))
+    assert all(a.caps[SPECIALIST] != 4096 for a in tight_inst.actions)
+    assert any(a.caps[SPECIALIST] == 0 for a in tight_inst.actions)

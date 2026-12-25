@@ -74,12 +74,12 @@ Pass criteria:
 
 ```bash
 # 1. Local setup and three-domain panel verification
-python3 scripts/setup-judge.py --verify
-python3 scripts/build-benchmark.py --verify
+python3 scripts/setup-judge.py --verify-only
+python3 scripts/build-benchmark.py verify
 
 # 2. Hardware physics probe and V1 open-loop variance test (low-priority Zenith zone 5)
 scripts/zenith-job.sh start -- scripts/probe-physics.py
-scripts/zenith-job.sh start -- scripts/verify-capacity.py --mode open-loop
+scripts/zenith-job.sh start -- scripts/verify-capacity.py --backend live --mode open-loop
 
 # 3. Panel collection (GPU decode on Zenith, decoupled CPU WASI grading locally)
 scripts/zenith-job.sh start -- scripts/collect-panel.py --split heldout --tier specialist
@@ -87,9 +87,16 @@ scripts/zenith-job.sh start -- scripts/collect-panel.py --split heldout --tier g
 python3 scripts/collect-panel.py --split heldout --grade-only
 
 # 4. V2 phase diagram and Proposition 9 zero-ML partition valuation (CPU)
-python3 scripts/compute-phase-map.py --gate-max-cap 0 --partitions blind geometry domain domain_length
+python3 scripts/compute-phase-map.py --gate-max-cap 0 --partitions blind geometry domain domain_length \
+    --panel-run ~/.local/state/routing/stage2/dev-final \
+    --panel-dir ~/.local/state/routing/stage2/panel \
+    --physics ~/.local/state/routing/zenith/stage1-20261209T165137Z-jr0MRRkFog/artifacts/physics.json
 
 # 5. V3 multi-replica simulation and live two-A100 policy benchmarks
-python3 scripts/run-routing.py --mode sim --replicas 1 4 16 64 --include-burst
-scripts/zenith-job.sh start --gpus 2 -- scripts/run-routing.py --mode live --include-burst
+python3 scripts/run-routing.py --mode sim --replicas 1 4 16 64 --include-burst \
+    --panel-run ~/.local/state/routing/stage2/dev-final \
+    --physics ~/.local/state/routing/zenith/stage1-20261209T165137Z-jr0MRRkFog/artifacts/physics.json
+scripts/zenith-job.sh start --gpus 2 -- scripts/run-routing.py --mode live --include-burst \
+    --panel-run /personal_fast_storage/routing/runs/HELDOUT_RUN/artifacts \
+    --physics /personal_fast_storage/routing/runs/PHYSICS_RUN/artifacts/physics.json
 ```

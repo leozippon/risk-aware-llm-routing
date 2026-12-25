@@ -1,31 +1,33 @@
 #!/usr/bin/env python3
-"""Unified V2/V3 policy benchmark runner (`--mode sim|live`) with multi-replica & burst support.
+"""Unified V2/V3 policy benchmark runner (`--mode sim|live`) with multi-replica and burst support.
 
 Supports all contracted policies (`primal-dual`, `two-price`, `slot-only`, `static-randomized`,
-`static-cascade`, `always-specialist`, `always-gate`, `jsq`, `least-kv`) plus the clairvoyant
-T1 fluid upper bound, stationary loads and non-stationary burst schedules, and zero-ML prompt
-partitions (`blind`, `geometry`, `domain`, `domain_length`).
+`static-cascade`, `always-specialist`, `always-gate`, `jsq`, `least-kv`, plus optional
+`primal-dual-warm` and `slot-only-pd` variants), the clairvoyant hindsight fluid upper bound,
+stationary loads and non-stationary burst schedules, and all four zero-ML prompt partitions
+(`blind`, `geometry`, `domain`, `domain_length`).
 
 Examples:
     # Local multi-replica DES benchmark (CPU)
-    python3 scripts/run-routing.py --mode sim \\
-        --panel-run ~/.local/state/routing/stage2/dev-final \\
-        --panel-dir ~/.local/state/routing/stage2/panel \\
-        --physics ~/.local/state/routing/zenith/stage1-20261209T165137Z-jr0MRRkFog/artifacts/physics.json \\
-        --capacity ~/.local/state/routing/zenith/stage1-20261221T165543Z-NdzBZrgwkr/artifacts/aggregate.json \\
-        --replicas 1 4 16 64 --loads 0.10 0.25 0.50 \\
+    python3 scripts/run-routing.py --mode sim \
+        --panel-run ~/.local/state/routing/stage2/dev-final \
+        --panel-dir ~/.local/state/routing/stage2/panel \
+        --physics ~/.local/state/routing/zenith/stage1-20261209T165137Z-jr0MRRkFog/artifacts/physics.json \
+        --capacity ~/.local/state/routing/zenith/stage1-20261221T165543Z-NdzBZrgwkr/artifacts/aggregate.json \
+        --replicas 1 4 16 64 --loads 0.10 0.25 0.50 --include-burst \
         --out /tmp/v3-sim.json --markdown-out /tmp/v3-sim.md
 
     # Live 2xA100 Zenith benchmark (auto-allocates 2 GPUs via zenith-job.sh)
-    scripts/zenith-job.sh start -- scripts/run-routing.py --mode live \\
-        --panel-run /personal_fast_storage/routing-stage1/runs/.../artifacts \\
-        --physics /personal_fast_storage/routing-stage1/runs/.../artifacts/physics.json \\
+    scripts/zenith-job.sh start -- scripts/run-routing.py --mode live \
+        --panel-run /personal_fast_storage/routing-stage1/runs/.../artifacts \
+        --physics /personal_fast_storage/routing-stage1/runs/.../artifacts/physics.json \
         --loads 0.20 0.45 --requests 256
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import dataclasses
 import json
 import math
@@ -43,7 +45,7 @@ if str(ROOT / "src") not in sys.path:
 
 from triage import analysis, benchmark, fluid, judge, live, physics, policy, serving, simulation  # noqa: E402
 
-ALL_POLICIES = (
+DEFAULT_POLICIES = (
     "primal-dual",
     "two-price",
     "slot-only",
@@ -54,6 +56,7 @@ ALL_POLICIES = (
     "jsq",
     "least-kv",
 )
+SUPPORTED_POLICIES = (*DEFAULT_POLICIES, "primal-dual-warm", "slot-only-pd")
 
 
 def _to_jsonable(obj):
@@ -65,15 +68,17 @@ def _to_jsonable(obj):
         return [_to_jsonable(v) for v in obj]
     if isinstance(obj, Path):
         return str(obj)
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
     return obj
 
 
 class _TimedPolicy:
     """Transparent wrapper measuring O(1) decision latency in microseconds."""
 
-    def __init__(self, inner: policy.RoutingPolicy):
+    def __init__(self, inner: policy.RoutingPolicy, *, label: str | None = None):
         self._inner = inner
-        self.name = inner.name
+        self.name = label or inner.name
         self.decision_us: list[float] = []
 
     def decide(self, question: benchmark.Question, snapshot: policy.ClusterSnapshot) -> policy.Decision:
@@ -103,70 +108,129 @@ def _parse_burst_schedule(raw: str) -> list[tuple[float, float]]:
     return out
 
 
-def _load_rows_and_questions(panel_run: Path, panel_dir: Path, split: str) -> tuple[list[dict], dict[str, dict]]:
+def _load_rows_and_questions(
+    panel_run: Path,
+    panel_dir: Path,
+    split: str,
+) -> tuple[list[dict], dict[str, dict], dict[str, dict]]:
     graded_dir = panel_run / "graded"
     if not graded_dir.is_dir():
         raise FileNotFoundError(f"missing graded/ directory under {panel_run}")
-    rows = [row for path in sorted(graded_dir.glob("*.jsonl.gz")) for row in judge.read_cell(path)]
-    if not rows:
-        raise ValueError(f"no graded cells found under {graded_dir}")
-    loaded = benchmark.load_questions(panel_dir, heldout=(split == "heldout"))
-    qlist = loaded[0] if isinstance(loaded, tuple) else loaded
+    loaded_q = benchmark.load_questions(panel_dir, heldout=(split == "heldout"))
+    qlist = loaded_q[0] if isinstance(loaded_q, tuple) else loaded_q
     qmap = {
         (q["id"] if isinstance(q, dict) else q.id): (
             q if isinstance(q, dict) else {"id": q.id, "domain": q.domain, "question": q.question}
         )
         for q in qlist
     }
-    return rows, qmap
+    loaded_l = benchmark.load_labels(panel_dir, heldout=(split == "heldout"))
+    labels = loaded_l[0] if isinstance(loaded_l, tuple) else loaded_l
+
+    rows = []
+    for path in sorted(graded_dir.glob("*.jsonl.gz")):
+        for row in judge.read_cell(path):
+            qid = str(row["id"])
+            text = row.get("question") or (qmap[qid]["question"] if qid in qmap else "")
+            rows.append({**row, "question": text})
+    if not rows:
+        raise ValueError(f"no graded cells found under {graded_dir}")
+    return rows, qmap, labels
 
 
 def _make_policy(
     name: str,
     inst: fluid.Instance,
-    tiers: tuple[physics.TierPhysics, physics.TierPhysics],
     part_spec: benchmark.PartitionSpec,
     *,
     load: float,
     replicas: int,
     seed: int,
     z_margin: float,
+    v_scale: float,
     warm_start: bool,
+    resolve_interval: float | None,
 ) -> policy.RoutingPolicy:
+    spec_caps = [a.cap for a in inst.actions if a.tier == physics.SPECIALIST and a.cap is not None]
+    gate_caps = [a.cap for a in inst.actions if a.tier == physics.GATE and a.cap is not None]
+    max_spec = max(spec_caps) if spec_caps else 4096
+    min_gate = min(gate_caps) if gate_caps else 0
+
     if name == "primal-dual":
         return policy.PrimalDualPolicy(
             inst,
-            tiers,
-            part_spec,
             replicas=replicas,
+            v_scale=v_scale,
             z_risk=z_margin,
             warm_start_load=load if warm_start else None,
+            partition_spec=part_spec,
+            name="primal-dual",
+        )
+    if name == "primal-dual-warm":
+        return policy.PrimalDualPolicy(
+            inst,
+            replicas=replicas,
+            v_scale=v_scale,
+            z_risk=z_margin,
+            warm_start_load=load,
+            partition_spec=part_spec,
+            name="primal-dual-warm",
         )
     if name == "two-price":
-        return policy.TwoPriceIndexPolicy(inst, tiers, part_spec, load=load, replicas=replicas, z=z_margin)
+        return policy.TwoPriceIndexPolicy(
+            inst,
+            load=load,
+            replicas=replicas,
+            z=z_margin,
+            resolve_interval=resolve_interval,
+            partition_spec=part_spec,
+        )
     if name == "slot-only":
-        return policy.SlotPriceOnlyPolicy(inst, tiers, part_spec, load=load, replicas=replicas)
+        return policy.SlotPriceOnlyPolicy(
+            inst,
+            load=load,
+            replicas=replicas,
+            mode="fluid",
+            z=z_margin,
+            v_scale=v_scale,
+            partition_spec=part_spec,
+        )
+    if name == "slot-only-pd":
+        return policy.SlotPriceOnlyPolicy(
+            inst,
+            load=load if warm_start else None,
+            replicas=replicas,
+            mode="primal-dual",
+            z=z_margin,
+            v_scale=v_scale,
+            partition_spec=part_spec,
+        )
     if name == "static-randomized":
-        return policy.StaticRandomizedPolicy(inst, part_spec, load=load, replicas=replicas, z=z_margin, seed=seed)
+        return policy.StaticRandomizedPolicy(
+            inst,
+            load=load,
+            replicas=replicas,
+            z=0.0,
+            seed=seed,
+            partition_spec=part_spec,
+        )
     if name == "static-cascade":
-        return policy.StaticCascadePolicy(gate_cap=0, specialist_cap=4096, referral_threshold=0.5)
+        return policy.StaticCascadePolicy(inst, gate_cap=min_gate)
     if name == "always-specialist":
-        return policy.AlwaysSpecialistPolicy(cap=4096)
+        return policy.AlwaysSpecialistPolicy(cap=max_spec)
     if name == "always-gate":
-        return policy.AlwaysGatePolicy(cap=0)
+        return policy.AlwaysGatePolicy(cap=min_gate)
     if name == "jsq":
-        return policy.JoinShortestQueuePolicy(gate_cap=0, specialist_cap=4096)
+        return policy.JoinShortestQueuePolicy(
+            gate_slots=inst.slots[physics.GATE],
+            specialist_slots=inst.slots[physics.SPECIALIST],
+            replicas=replicas,
+            gate_cap=min_gate,
+            specialist_cap=max_spec,
+        )
     if name == "least-kv":
-        return policy.LeastKVPolicy(gate_cap=0, specialist_cap=4096)
+        return policy.LeastKVPolicy(gate_cap=min_gate, specialist_cap=max_spec)
     raise ValueError(f"unknown policy: {name}")
-
-
-def _cvar(values: np.ndarray, alpha: float = 0.95) -> float:
-    if values.size == 0:
-        return 0.0
-    q = float(np.quantile(values, alpha))
-    tail = values[values >= q]
-    return float(np.mean(tail)) if tail.size else q
 
 
 def _summarize_requests(
@@ -176,60 +240,106 @@ def _summarize_requests(
     *,
     slo_seconds: float,
     ci_blocks: int,
+    fluid_bound_per_replica: float | None = None,
 ) -> dict:
-    served = [r for r in reqs if not r.declined]
-    delays = np.array([r.delay for r in served], dtype=float)
-    ttfts = np.array([r.ttft for r in served], dtype=float)
-    net_vals = [float(r.net_value) for r in reqs]
-    accs = [float(r.quality) for r in reqs]
-    goodput_flags = [1.0 if (not r.declined and r.delay <= slo_seconds and r.quality > 0.5) else 0.0 for r in reqs]
+    sim_sum = simulation.summarize_simulation(
+        reqs,
+        stats,
+        sla_seconds=slo_seconds,
+        blocks=ci_blocks,
+        fluid_bound_per_replica=fluid_bound_per_replica,
+    )
     dec_arr = np.array(decision_us, dtype=float) if decision_us else np.array([0.0])
+    spec_tel = (stats.get("tiers") or {}).get("specialist") or {}
+    gate_tel = (stats.get("tiers") or {}).get("gate") or {}
 
     return {
-        "requests": len(reqs),
-        "served": len(served),
-        "declined": len(reqs) - len(served),
-        "decline_share": (len(reqs) - len(served)) / max(1, len(reqs)),
-        "referred_share": sum(1 for r in served if r.referred) / max(1, len(reqs)),
-        "welfare_mean": float(np.mean(net_vals)) if net_vals else 0.0,
-        "welfare_ci": _to_jsonable(simulation.batch_means_ci(net_vals, blocks=min(ci_blocks, max(2, len(net_vals) // 4)))) if len(net_vals) >= 8 else None,
-        "accuracy_mean": float(np.mean(accs)) if accs else 0.0,
-        "delay_mean_s": float(np.mean(delays)) if delays.size else 0.0,
-        "delay_p95_s": float(np.quantile(delays, 0.95)) if delays.size else 0.0,
-        "delay_p99_s": float(np.quantile(delays, 0.99)) if delays.size else 0.0,
-        "delay_cvar95_s": _cvar(delays, 0.95),
-        "ttft_mean_s": float(np.mean(ttfts)) if ttfts.size else 0.0,
-        "ttft_p95_s": float(np.quantile(ttfts, 0.95)) if ttfts.size else 0.0,
-        "tpot_mean_s": stats.get("tpot_mean_s"),
-        "kv_preemptions": stats.get("preemptions", stats.get("kv_preemptions", 0)),
+        "requests": sim_sum["n"],
+        "served": sim_sum["served_n"],
+        "declined": sim_sum["declined_n"],
+        "decline_share": sim_sum["decline_share"],
+        "referred_share": sim_sum["referral_share"],
+        "cascade_assigned_share": sim_sum["cascade_assigned_share"],
+        "direct_gate_share": sim_sum["direct_gate_share"],
+        "direct_specialist_share": sim_sum["direct_specialist_share"],
+        "welfare_mean": sim_sum["mean_net_value"],
+        "welfare_ci": _to_jsonable(sim_sum["net_value_ci95"]),
+        "cluster_welfare_per_second": sim_sum["cluster_welfare_per_second"],
+        "per_replica_welfare_per_second": sim_sum["per_replica_welfare_per_second"],
+        "fluid_cluster_bound": sim_sum.get("fluid_cluster_bound"),
+        "optimality_gap": sim_sum.get("optimality_gap"),
+        "scaled_gap_over_sqrt_n": sim_sum.get("scaled_gap_over_sqrt_n"),
+        "accuracy_mean": sim_sum["mean_quality"],
+        "served_accuracy": sim_sum["served_accuracy"],
+        "delay_mean_s": sim_sum["mean_delay_seconds"],
+        "delay_p95_s": sim_sum["p95_delay_seconds"],
+        "delay_p99_s": sim_sum["p99_delay_seconds"],
+        "delay_cvar95_s": sim_sum["cvar95_delay_seconds"],
+        "served_delay_mean_s": sim_sum["served_mean_delay_seconds"],
+        "served_delay_p95_s": sim_sum["served_p95_delay_seconds"],
+        "served_delay_p99_s": sim_sum["served_p99_delay_seconds"],
+        "served_delay_cvar95_s": sim_sum["served_cvar95_delay_seconds"],
+        "ttft_mean_s": sim_sum["mean_ttft_seconds"],
+        "ttft_p95_s": sim_sum["p95_ttft_seconds"],
+        "tpot_mean_s": sim_sum["mean_tpot_seconds"],
+        "tpot_p95_s": sim_sum["p95_tpot_seconds"],
+        "kv_preemptions": sim_sum["preemptions_total"],
+        "specialist_kv_preemptions": int(spec_tel.get("preemptions", 0)),
+        "gate_kv_preemptions": int(gate_tel.get("preemptions", 0)),
+        "specialist_recomputed_tokens": int(spec_tel.get("recomputed_tokens", 0)),
+        "specialist_mean_kv_fraction": spec_tel.get("mean_kv_fraction"),
+        "specialist_mean_waiting": spec_tel.get("mean_waiting"),
         "slo_seconds": slo_seconds,
-        "slo_goodput": float(np.mean(goodput_flags)) if goodput_flags else 0.0,
+        "on_time_correct_share": sim_sum["on_time_correct"] / max(1, sim_sum["n"]),
+        "slo_goodput_per_second": sim_sum["slo_goodput"],
         "decision_latency_mean_us": float(np.mean(dec_arr)),
         "decision_latency_p99_us": float(np.quantile(dec_arr, 0.99)),
         "raw_stats": _to_jsonable(stats),
     }
 
 
+def _to_live_events(events: list[tuple[float, dict]]) -> list[tuple[float, benchmark.Question]]:
+    out: list[tuple[float, benchmark.Question]] = []
+    for ts, row in events:
+        pt = tuple(row["prompt_tokens"]) if isinstance(row.get("prompt_tokens"), (list, tuple)) else None
+        out.append(
+            (
+                float(ts),
+                benchmark.Question(
+                    id=str(row["id"]),
+                    domain=str(row["domain"]),
+                    question=str(row["question"]),
+                    prompt_tokens=pt,
+                ),
+            )
+        )
+    return out
+
+
 def _render_markdown(report: dict) -> str:
     lines = [f"# V3 Routing Policy Benchmark (`mode={report['mode']}`)", ""]
     lines.append(
         f"- Split: `{report['split']}` | Partition: `{report['partition']}` | "
-        f"Gate cap: `{report['gate_max_cap']}` | Delay cost `c={report['delay_cost']}` | SLO: `{report['slo_seconds']}s`"
+        f"Gate cap: `{report['gate_max_cap']}` | Specialist slots: `{report['specialist_slots']}` | "
+        f"Pool fraction: `{report['pool_fraction']}` | Delay cost `c={report['delay_cost']}` | SLO: `{report['slo_seconds']}s`"
     )
     lines.append("")
     lines.append(
-        "| Regime | Replicas | Policy | Welfare | Fluid UB | Acc | Mean Lat (s) | P95 (s) | P99 (s) | CVaR95 (s) | Preempt | Decline | Goodput | Dec (us) |"
+        "| Regime | Replicas | Policy | Welfare | Trace UB | Acc | Mean Lat (s) | P95 (s) | P99 (s) | CVaR95 (s) | Preempt | Decline | On-Time Acc | Goodput/s | Dec (us) |"
     )
-    lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for cell in report["cells"]:
-        ub = cell.get("clairvoyant_upper_bound")
+        if "policies" not in cell:
+            continue
+        ub = cell.get("clairvoyant_per_arrival_net_value")
         ub_s = f"{ub:.4f}" if isinstance(ub, (int, float)) else "n/a"
         for pname, m in cell["policies"].items():
             lines.append(
                 f"| {cell['regime']} | {cell['replicas']} | `{pname}` | {m['welfare_mean']:.4f} | {ub_s} | "
                 f"{m['accuracy_mean']:.3f} | {m['delay_mean_s']:.2f} | {m['delay_p95_s']:.2f} | "
                 f"{m['delay_p99_s']:.2f} | {m['delay_cvar95_s']:.2f} | {m['kv_preemptions']} | "
-                f"{100.0 * m['decline_share']:.1f}% | {m['slo_goodput']:.3f} | {m['decision_latency_mean_us']:.1f} |"
+                f"{100.0 * m['decline_share']:.1f}% | {m['on_time_correct_share']:.3f} | "
+                f"{m['slo_goodput_per_second']:.3f} | {m['decision_latency_mean_us']:.1f} |"
             )
     lines.append("")
     return "\n".join(lines)
@@ -244,34 +354,44 @@ def main(argv: list[str] | None = None) -> None:
         type=Path,
         default=Path(os.environ.get("ROUTING_PANEL_DIR", str(Path.home() / ".local/state/routing/stage2/panel"))),
     )
+    parser.add_argument(
+        "--judge-dir",
+        type=Path,
+        default=Path(os.environ.get("ROUTING_JUDGE_DIR", str(Path.home() / ".local/state/routing/stage1/judge"))),
+    )
     parser.add_argument("--physics", type=Path, required=True, help="physics.json from probe-physics.py")
     parser.add_argument("--capacity", type=Path, default=None, help="optional capacity aggregate.json")
     parser.add_argument("--split", choices=benchmark.SPLITS, default="dev")
     parser.add_argument("--partition", choices=benchmark.PARTITION_SCHEMES, default="geometry")
     parser.add_argument("--gate-max-cap", default="0", help="fast-gate cap (default: 0) or 'none' for unrestricted")
+    parser.add_argument("--gate-slots", type=int, default=None)
     parser.add_argument("--specialist-slots", type=int, default=8)
-    parser.add_argument("--pool-fraction", type=float, default=1.0)
+    parser.add_argument("--gate-pool-fraction", type=float, default=1.0)
+    parser.add_argument("--pool-fraction", type=float, default=1.0, help="specialist KV pool fraction (default: 1.0)")
     parser.add_argument("--delay-cost", type=float, default=0.005)
     parser.add_argument("--fallback-value", type=float, default=0.0)
     parser.add_argument("--slo-seconds", type=float, default=30.0)
-    parser.add_argument("--z-margin", type=float, default=1.5)
+    parser.add_argument("--z-margin", type=float, default=1.0)
+    parser.add_argument("--v-scale", type=float, default=2.0)
+    parser.add_argument("--resolve-interval", type=float, default=None, help="optional periodic LP re-solve interval (s) for two-price")
     parser.add_argument("--primal-dual-warm-start", action="store_true", help="warm-start PrimalDualPolicy at fluid prices (default: prior-free)")
     parser.add_argument("--referral-thresholds", type=float, nargs="+", default=[0.3, 0.5, 0.7])
     parser.add_argument("--replicas", type=int, nargs="+", default=[1])
     parser.add_argument("--loads", type=float, nargs="+", default=[0.15, 0.35, 0.65], help="stationary arrival rates per replica (req/s)")
     parser.add_argument("--burst-schedule", default=None, help="non-stationary burst schedule 'r1:d1,r2:d2,...' per replica")
-    parser.add_argument("--requests", type=int, default=512, help="arrivals per stationary cell")
+    parser.add_argument("--include-burst", action="store_true", help="include a default 3-stage light -> 2.5x overload -> recovery burst cell")
+    parser.add_argument("--requests", type=int, default=512, help="arrivals per stationary cell per replica")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--ci-blocks", type=int, default=20)
-    parser.add_argument("--policies", nargs="+", choices=ALL_POLICIES, default=list(ALL_POLICIES))
+    parser.add_argument("--policies", nargs="+", choices=SUPPORTED_POLICIES, default=list(DEFAULT_POLICIES))
     parser.add_argument("--no-prefill-stall", action="store_true", help="disable serial prefill stall interference in DES")
+    parser.add_argument("--speed-scales", type=float, nargs=2, default=[1.0, 1.0], metavar=("GATE_SCALE", "SPEC_SCALE"))
     # Live 2xA100 options
     parser.add_argument("--gate-weights", type=Path, default=Path(os.environ.get("ROUTING_GATE_WEIGHTS", "/personal_fast_storage/routing-stage0-20261209/models/gate")))
     parser.add_argument("--specialist-weights", type=Path, default=Path(os.environ.get("ROUTING_SPECIALIST_WEIGHTS", "/personal_fast_storage/routing-stage0-20261209/models/specialist")))
     parser.add_argument("--gate-port", type=int, default=8001)
     parser.add_argument("--specialist-port", type=int, default=8002)
     parser.add_argument("--live-timeout", type=float, default=3600.0)
-    parser.add_argument("--v2-plateau-check", action="store_true", help="also run live.run_v2_plateau_check in live mode")
     parser.add_argument("--out", type=Path, default=None, help="JSON output path (default: $ROUTING_RUN_DIR/routing-benchmark.json or stdout)")
     parser.add_argument("--markdown-out", type=Path, default=None, help="optional Markdown summary table path")
     args = parser.parse_args(argv)
@@ -280,76 +400,109 @@ def main(argv: list[str] | None = None) -> None:
         signal.signal(sig, lambda s, _: (_ for _ in ()).throw(SystemExit(128 + s)))
 
     gate_max_cap = None if args.gate_max_cap.lower() in ("none", "unrestricted", "all") else int(args.gate_max_cap)
-    rows, qmap = _load_rows_and_questions(args.panel_run.expanduser().resolve(), args.panel_dir.expanduser().resolve(), args.split)
+    rows, qmap, labels = _load_rows_and_questions(
+        args.panel_run.expanduser().resolve(),
+        args.panel_dir.expanduser().resolve(),
+        args.split,
+    )
     probe = json.loads(args.physics.expanduser().resolve().read_text(encoding="utf-8"))
     cap_agg = json.loads(args.capacity.expanduser().resolve().read_text(encoding="utf-8")) if args.capacity else None
 
-    tiers = (
-        physics.TierPhysics.from_probe(probe["tiers"]["gate"], pool_fraction=args.pool_fraction),
-        physics.TierPhysics.from_probe(
-            probe["tiers"]["specialist"],
-            capacity_aggregate=cap_agg,
-            max_num_seqs=args.specialist_slots,
-            pool_fraction=args.pool_fraction,
-        ),
+    tiers = physics.tiers_from_probe(
+        probe,
+        capacity_aggregate=cap_agg,
+        gate_slots=args.gate_slots,
+        specialist_slots=args.specialist_slots,
+        gate_pool_fraction=args.gate_pool_fraction,
+        specialist_pool_fraction=args.pool_fraction,
     )
     part_spec = benchmark.fit_partition(args.partition, rows)
+    paired_rows = analysis.pair_panel_rows(rows, questions=qmap, partition=part_spec)
+    taus = tuple(args.referral_thresholds)
+
     summary = analysis.summarize_panel(
         rows,
         questions=qmap,
         partition=part_spec,
         tiers=tiers,
-        referral_thresholds=tuple(args.referral_thresholds),
+        referral_thresholds=taus,
     )
     inst = fluid.build_instance(
         summary,
         tiers,
         gate_max_cap=gate_max_cap,
+        referral_thresholds=taus,
         bound_mode=False,
         delay_cost=args.delay_cost,
         fallback_value=args.fallback_value,
+        serial_prefill_stall=not args.no_prefill_stall,
     )
     bound_inst = fluid.build_instance(
         summary,
         tiers,
         gate_max_cap=gate_max_cap,
+        referral_thresholds=taus,
         bound_mode=True,
         delay_cost=args.delay_cost,
         fallback_value=args.fallback_value,
+        serial_prefill_stall=not args.no_prefill_stall,
     )
+    inst_bounds = fluid.boundaries(inst)
 
     regimes: list[tuple[str, float, list[tuple[float, float]] | None]] = [
         (f"stationary-{rho:g}", rho, None) for rho in args.loads
     ]
-    if args.burst_schedule:
-        sched = _parse_burst_schedule(args.burst_schedule)
+    burst_raw = args.burst_schedule
+    if burst_raw is None and args.include_burst:
+        base_rate = max(args.loads) if args.loads else 0.40
+        r_light = round(max(0.04, 0.40 * base_rate), 4)
+        r_spike = round(max(0.20, 2.50 * base_rate), 4)
+        dur_light = round(max(10.0, 0.25 * args.requests / r_light), 1)
+        dur_spike = round(max(10.0, 0.50 * args.requests / r_spike), 1)
+        burst_raw = f"{r_light}:{dur_light},{r_spike}:{dur_spike},{r_light}:{dur_light}"
+    if burst_raw:
+        sched = _parse_burst_schedule(burst_raw)
         mean_rate = sum(r * d for r, d in sched) / sum(d for _, d in sched)
-        regimes.append((f"burst-{args.burst_schedule}", mean_rate, sched))
+        regimes.append((f"burst-{burst_raw}", mean_rate, sched))
 
+    speed_scales = (float(args.speed_scales[0]), float(args.speed_scales[1]))
     cells = []
+
     if args.mode == "sim":
         for n_rep in args.replicas:
             for regime_name, rho, sched in regimes:
                 if sched is None:
-                    events = simulation.poisson_events(rows, rho * n_rep, args.requests * n_rep, args.seed)
+                    events = simulation.poisson_events(paired_rows, rho * n_rep, args.requests * n_rep, args.seed)
                 else:
-                    scaled_sched = [(r * n_rep, d) for r, d in sched]
-                    events = simulation.nonstationary_events(rows, scaled_sched, args.seed)
-                ub = policy.clairvoyant_upper_bound(bound_inst, load=rho, replicas=n_rep)
+                    # nonstationary_events expects (duration_seconds, rate_per_second) tuples!
+                    scaled_sched = [(d, r * n_rep) for r, d in sched]
+                    events = simulation.nonstationary_events(paired_rows, scaled_sched, args.seed)
+                ub_info = policy.clairvoyant_upper_bound(
+                    events,
+                    tiers,
+                    replicas=n_rep,
+                    gate_max_cap=gate_max_cap,
+                    referral_thresholds=taus,
+                    bound_mode=True,
+                    delay_cost=args.delay_cost,
+                    fallback_value=args.fallback_value,
+                )
+                fluid_bound_per_rep = fluid.solve(bound_inst, rho).value if sched is None else None
                 pol_results = {}
                 for pname in args.policies:
                     inner = _make_policy(
                         pname,
                         inst,
-                        tiers,
                         part_spec,
                         load=rho,
                         replicas=n_rep,
                         seed=args.seed,
                         z_margin=args.z_margin,
+                        v_scale=args.v_scale,
                         warm_start=args.primal_dual_warm_start,
+                        resolve_interval=args.resolve_interval,
                     )
-                    timed = _TimedPolicy(inner)
+                    timed = _TimedPolicy(inner, label=pname)
                     reqs, stats = simulation.simulate_cluster(
                         events,
                         tiers,
@@ -358,60 +511,110 @@ def main(argv: list[str] | None = None) -> None:
                         delay_cost=args.delay_cost,
                         fallback_value=args.fallback_value,
                         serial_prefill_stall=not args.no_prefill_stall,
+                        speed_scales=speed_scales,
                     )
                     pol_results[pname] = _summarize_requests(
-                        reqs, stats, timed.decision_us, slo_seconds=args.slo_seconds, ci_blocks=args.ci_blocks
+                        reqs,
+                        stats,
+                        timed.decision_us,
+                        slo_seconds=args.slo_seconds,
+                        ci_blocks=args.ci_blocks,
+                        fluid_bound_per_replica=fluid_bound_per_rep,
                     )
                 cells.append(
                     {
                         "regime": regime_name,
                         "load_per_replica": rho,
                         "replicas": n_rep,
-                        "clairvoyant_upper_bound": float(ub) if isinstance(ub, (int, float)) else _to_jsonable(ub),
+                        "clairvoyant_per_arrival_net_value": ub_info["per_arrival_net_value"],
+                        "clairvoyant_upper_bound": _to_jsonable(ub_info),
+                        "fluid_bound_per_replica": fluid_bound_per_rep,
                         "policies": pol_results,
                     }
                 )
     else:
         out_dir = Path(os.environ.get("ROUTING_RUN_DIR", ".")).expanduser().resolve()
         out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        weights_map = {
-            "gate": args.gate_weights.expanduser().resolve(),
-            "specialist": args.specialist_weights.expanduser().resolve(),
-        }
         ports = (args.gate_port, args.specialist_port)
-        with serving.managed_servers(
-            out_dir,
-            weights_map,
-            ports={"gate": ports[0], "specialist": ports[1]},
-            scheduler_cls="triage.physics.EventObserverScheduler",
-        ) as clients_map:
-            clients = (clients_map["gate"], clients_map["specialist"])
+        devices = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
+        gate_dev = devices[0].strip()
+        spec_dev = devices[1].strip() if len(devices) > 1 else devices[0].strip()
+        gate_log = out_dir / "gate.live.server.log"
+        spec_log = out_dir / "specialist.live.server.log"
+        gate_ev = out_dir / "gate.live.scheduler.jsonl"
+        spec_ev = out_dir / "specialist.live.scheduler.jsonl"
+        for p in (gate_log, spec_log, gate_ev, spec_ev):
+            p.unlink(missing_ok=True)
+
+        specs = [
+            {
+                "tier": "gate",
+                "weights": args.gate_weights.expanduser().resolve(),
+                "port": ports[0],
+                "device": gate_dev,
+                "log_path": gate_log,
+                "max_num_seqs": tiers[physics.GATE].max_num_seqs,
+                "kv_cache_bytes": round(tiers[physics.GATE].capacity_mib * physics.MIB),
+                "scheduler_cls": "triage.physics.EventObserverScheduler",
+                "extra_env": {physics.SCHEDULER_EVENTS_ENV: str(gate_ev), "PYTHONPATH": str(ROOT / "src")},
+            },
+            {
+                "tier": "specialist",
+                "weights": args.specialist_weights.expanduser().resolve(),
+                "port": ports[1],
+                "device": spec_dev,
+                "log_path": spec_log,
+                "max_num_seqs": tiers[physics.SPECIALIST].max_num_seqs,
+                "kv_cache_bytes": round(tiers[physics.SPECIALIST].capacity_mib * physics.MIB),
+                "scheduler_cls": "triage.physics.EventObserverScheduler",
+                "extra_env": {physics.SCHEDULER_EVENTS_ENV: str(spec_ev), "PYTHONPATH": str(ROOT / "src")},
+            },
+        ]
+        judge_dir = args.judge_dir.expanduser().resolve()
+        with serving.managed_servers(specs) as (clients, check_alive):
             for regime_name, rho, sched in regimes:
                 if sched is None:
-                    events = simulation.poisson_events(rows, rho, args.requests, args.seed)
+                    events = simulation.poisson_events(paired_rows, rho, args.requests, args.seed)
                 else:
-                    events = simulation.nonstationary_events(rows, sched, args.seed)
-                ub = policy.clairvoyant_upper_bound(bound_inst, load=rho, replicas=1)
+                    scaled_sched = [(d, r) for r, d in sched]
+                    events = simulation.nonstationary_events(paired_rows, scaled_sched, args.seed)
+                live_events = _to_live_events(events)
+                ub_info = policy.clairvoyant_upper_bound(
+                    events,
+                    tiers,
+                    replicas=1,
+                    gate_max_cap=gate_max_cap,
+                    referral_thresholds=taus,
+                    bound_mode=True,
+                    delay_cost=args.delay_cost,
+                    fallback_value=args.fallback_value,
+                )
                 pol_results = {}
                 for pname in args.policies:
                     inner = _make_policy(
                         pname,
                         inst,
-                        tiers,
                         part_spec,
                         load=rho,
                         replicas=1,
                         seed=args.seed,
                         z_margin=args.z_margin,
+                        v_scale=args.v_scale,
                         warm_start=args.primal_dual_warm_start,
+                        resolve_interval=args.resolve_interval,
                     )
-                    timed = _TimedPolicy(inner)
-                    live_res = live.run_open_loop_policy(
-                        events,
-                        timed,
-                        clients,
-                        ports,
-                        timeout=args.live_timeout,
+                    timed = _TimedPolicy(inner, label=pname)
+                    cell_timeout = max(args.live_timeout, live_events[-1][0] + 600.0)
+                    live_res = asyncio.run(
+                        live.run_open_loop_policy(
+                            live_events,
+                            timed,
+                            (clients[0], clients[1]),
+                            ports,
+                            timeout=cell_timeout,
+                            check_servers=check_alive,
+                            scheduler_events=(gate_ev, spec_ev),
+                        )
                     )
                     sim_reqs, sim_stats = simulation.simulate_cluster(
                         events,
@@ -419,24 +622,46 @@ def main(argv: list[str] | None = None) -> None:
                         _make_policy(
                             pname,
                             inst,
-                            tiers,
                             part_spec,
                             load=rho,
                             replicas=1,
                             seed=args.seed,
                             z_margin=args.z_margin,
+                            v_scale=args.v_scale,
                             warm_start=args.primal_dual_warm_start,
+                            resolve_interval=args.resolve_interval,
                         ),
                         replicas=1,
                         delay_cost=args.delay_cost,
                         fallback_value=args.fallback_value,
                         serial_prefill_stall=not args.no_prefill_stall,
                     )
-                    cmp = live.compare_live_and_simulated(live_res, (sim_reqs, sim_stats))
+                    cmp = live.compare_live_and_simulated(
+                        live_res,
+                        sim_reqs,
+                        sim_stats,
+                        labels,
+                        judge_dir,
+                        delay_cost=args.delay_cost,
+                        fallback_value=args.fallback_value,
+                        sla_seconds=args.slo_seconds,
+                        blocks=args.ci_blocks,
+                    )
+                    obs = cmp["observed"] or {}
                     pol_results[pname] = {
-                        **_to_jsonable(live_res),
+                        "welfare_mean": obs.get("mean_net_value", 0.0),
+                        "accuracy_mean": obs.get("mean_quality", 0.0),
+                        "delay_mean_s": obs.get("mean_delay_seconds", 0.0),
+                        "delay_p95_s": obs.get("p95_delay_seconds", 0.0),
+                        "delay_p99_s": obs.get("p99_delay_seconds", 0.0),
+                        "delay_cvar95_s": obs.get("cvar95_delay_seconds", 0.0),
+                        "kv_preemptions": obs.get("preemptions_total", 0),
+                        "decline_share": obs.get("decline_share", 0.0),
+                        "on_time_correct_share": obs.get("on_time_correct", 0) / max(1, obs.get("n", 1)),
+                        "slo_goodput_per_second": obs.get("slo_goodput", 0.0),
                         "decision_latency_mean_us": float(np.mean(timed.decision_us)) if timed.decision_us else 0.0,
                         "decision_latency_p99_us": float(np.quantile(timed.decision_us, 0.99)) if timed.decision_us else 0.0,
+                        "live_measurement": _to_jsonable(live_res),
                         "sim_comparison": _to_jsonable(cmp),
                     }
                 cells.append(
@@ -444,21 +669,11 @@ def main(argv: list[str] | None = None) -> None:
                         "regime": regime_name,
                         "load_per_replica": rho,
                         "replicas": 1,
-                        "clairvoyant_upper_bound": float(ub) if isinstance(ub, (int, float)) else _to_jsonable(ub),
+                        "clairvoyant_per_arrival_net_value": ub_info["per_arrival_net_value"],
+                        "clairvoyant_upper_bound": _to_jsonable(ub_info),
                         "policies": pol_results,
                     }
                 )
-            if args.v2_plateau_check:
-                plateau_res = live.run_v2_plateau_check(
-                    rows=rows,
-                    instance=inst,
-                    tiers=tiers,
-                    partition=part_spec,
-                    clients=clients,
-                    ports=ports,
-                    timeout=args.live_timeout,
-                )
-                cells.append({"regime": "v2-plateau-check", "replicas": 1, "result": _to_jsonable(plateau_res)})
 
     report = {
         "study": "v3-routing-benchmark",
@@ -468,10 +683,13 @@ def main(argv: list[str] | None = None) -> None:
         "gate_max_cap": gate_max_cap,
         "specialist_slots": args.specialist_slots,
         "pool_fraction": args.pool_fraction,
+        "gate_pool_fraction": args.gate_pool_fraction,
+        "boundaries": _to_jsonable(fluid.phase_map(inst, [])["boundaries"]),
         "delay_cost": args.delay_cost,
         "fallback_value": args.fallback_value,
         "slo_seconds": args.slo_seconds,
         "z_margin": args.z_margin,
+        "v_scale": args.v_scale,
         "primal_dual_warm_start": args.primal_dual_warm_start,
         "cells": cells,
     }
@@ -490,7 +708,7 @@ def main(argv: list[str] | None = None) -> None:
         json.dump(report, sys.stdout, indent=2, ensure_ascii=False, allow_nan=False)
         sys.stdout.write("\n")
 
-    if args.markdown_out is not None and args.mode == "sim":
+    if args.markdown_out is not None:
         mp = args.markdown_out.expanduser().resolve()
         mp.parent.mkdir(parents=True, exist_ok=True)
         mp.write_text(_render_markdown(report), encoding="utf-8")

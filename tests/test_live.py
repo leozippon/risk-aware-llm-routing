@@ -276,3 +276,215 @@ def test_v3_open_loop_runner_and_live_vs_simulation_comparison(tmp_path: Path) -
     assert comp["fidelity"]["decision_disagreements"] == 0
     assert comp["fidelity"]["referral_disagreements"] == 0
     assert comp["fidelity"]["decline_disagreements"] == 0
+
+
+def test_cli_entrypoints_end_to_end_on_synthetic_artifacts(tmp_path: Path) -> None:
+    """Exercise compute-phase-map.py, verify-capacity.py, and run-routing.py end-to-end via main(argv)."""
+    import importlib.util
+    import json
+    import os
+
+    from triage.benchmark import Source, build_panel, write_panel
+    from triage.judge import write_cell
+
+    root = Path(__file__).resolve().parents[1]
+
+    def load_script(script_name: str):
+        path = root / "scripts" / script_name
+        spec = importlib.util.spec_from_file_location(script_name.replace("-", "_").removesuffix(".py"), path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    # 1. Materialize a valid 0700 synthetic panel (dev + heldout) with all 3 domains.
+    panel_dir = tmp_path / "panel"
+    os.mkdir(panel_dir, 0o700)
+    math_src = Source("math", "repo/math", "rev", "algebra/test.parquet", 0, "0" * 64)
+    mc_src = Source("mc", "repo/mc", "rev", "data/test.parquet", 0, "0" * 64)
+    code_src = Source("code", "repo/code", "rev", "test.jsonl", 0, "0" * 64)
+    src_rows = []
+    for i in range(8):
+        src_rows.append(
+            (math_src, i, {"problem": f"Compute {i} + 2.", "level": "Level 4", "solution": rf"\boxed{{{i + 2}}}"})
+        )
+        src_rows.append(
+            (
+                mc_src,
+                i,
+                {
+                    "question_id": f"mc-{i}",
+                    "category": "physics",
+                    "src": "stem-phys",
+                    "question": f"Choose option {i}?",
+                    "options": ["One", "Two", "Three", "Four"],
+                    "answer_index": i % 4,
+                    "answer": "ABCD"[i % 4],
+                },
+            )
+        )
+        pub = [{"input": "0\n", "output": "0\n", "testtype": "stdin"}]
+        priv = [{"input": f"{k}\n", "output": f"{k + i}\n", "testtype": "stdin"} for k in range(1, 10)]
+        src_rows.append(
+            (
+                code_src,
+                i,
+                {
+                    "platform": "atcoder",
+                    "contest_date": "2025-02-01T00:00:00",
+                    "question_id": f"abc_{i}",
+                    "question_content": f"Read integer from standard input and add {i}.\nSample Input:\n1",
+                    "metadata": "{}",
+                    "starter_code": "",
+                    "difficulty": "easy",
+                    "public_test_cases": json.dumps(pub),
+                    "private_test_cases": json.dumps(priv),
+                },
+            )
+        )
+    panel = build_panel(src_rows, counts={"math": 3, "mc": 3, "code": 3})
+    write_panel(panel_dir, panel)
+
+    # 2. Write graded cells and physics.json.
+    panel_run = tmp_path / "run"
+    for tier in ("gate", "specialist"):
+        for cap in (0, 512, 4096):
+            for dom in ("math", "mc", "code"):
+                qs = [q for q in panel.questions["dev"] if q["domain"] == dom]
+                cell_rows = []
+                for idx, q in enumerate(qs):
+                    easy = dom == "mc" or idx == 0
+                    corr = easy if (tier == "gate" or cap == 0) else (True if cap == 4096 else idx <= 1)
+                    cell_rows.append(
+                        {
+                            "id": q["id"],
+                            "domain": dom,
+                            "tier": tier,
+                            "cap": cap,
+                            "prompt_tokens": 80 + 40 * idx,
+                            "completion_tokens": (24 + cap // 8) if tier == "gate" else (48 + cap // 4),
+                            "parse_status": "valid",
+                            "low_decile_confidence": 0.90 if easy else 0.25,
+                            "correct": corr,
+                        }
+                    )
+                write_cell(panel_run / "graded" / f"{tier}-cap{cap}-{dom}.jsonl.gz", cell_rows)
+
+    physics_path = tmp_path / "physics.json"
+    physics_path.write_text(
+        json.dumps(
+            {
+                "compatible": True,
+                "tiers": {
+                    "gate": {
+                        "gamma_mib_per_token": 0.11,
+                        "capacity_mib": 1600.0,
+                        "setup_seconds": 0.01,
+                        "fixed_mib_per_sequence": 0.0,
+                        "block_tokens": 16,
+                        "max_num_seqs": 8,
+                        "measured_rates": {"1": 140.0, "4": 125.0, "8": 110.0},
+                    },
+                    "specialist": {
+                        "gamma_mib_per_token": 0.14,
+                        "capacity_mib": 1200.0,
+                        "setup_seconds": 0.02,
+                        "fixed_mib_per_sequence": 0.0,
+                        "block_tokens": 16,
+                        "max_num_seqs": 8,
+                        "measured_rates": {"1": 60.0, "4": 52.0, "8": 44.0},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pm_out = tmp_path / "pm.json"
+    pm_md = tmp_path / "pm.md"
+    load_script("compute-phase-map.py").main(
+        [
+            "--panel-run",
+            str(panel_run),
+            "--panel-dir",
+            str(panel_dir),
+            "--physics",
+            str(physics_path),
+            "--partitions",
+            "blind",
+            "geometry",
+            "--setting",
+            "8",
+            "0.5",
+            "--loads",
+            "0.1",
+            "0.4",
+            "--out",
+            str(pm_out),
+            "--markdown-out",
+            str(pm_md),
+        ]
+    )
+    pm_data = json.loads(pm_out.read_text(encoding="utf-8"))
+    assert len(pm_data["runs"]) == 2 and pm_md.is_file()
+
+    v1_out = tmp_path / "v1.json"
+    load_script("verify-capacity.py").main(
+        [
+            "--backend",
+            "sim",
+            "--mode",
+            "both",
+            "--panel-run",
+            str(panel_run),
+            "--physics",
+            str(physics_path),
+            "--caps",
+            "0",
+            "4096",
+            "--loads",
+            "0.1",
+            "--requests",
+            "80",
+            "--out",
+            str(v1_out),
+        ]
+    )
+    v1_data = json.loads(v1_out.read_text(encoding="utf-8"))
+    assert v1_data["closed_loop"] and v1_data["open_loop_t5"]
+
+    v3_out = tmp_path / "v3.json"
+    v3_md = tmp_path / "v3.md"
+    load_script("run-routing.py").main(
+        [
+            "--mode",
+            "sim",
+            "--panel-run",
+            str(panel_run),
+            "--panel-dir",
+            str(panel_dir),
+            "--physics",
+            str(physics_path),
+            "--partition",
+            "geometry",
+            "--specialist-slots",
+            "16",
+            "--pool-fraction",
+            "0.5",
+            "--loads",
+            "0.3",
+            "--include-burst",
+            "--requests",
+            "40",
+            "--policies",
+            "primal-dual",
+            "two-price",
+            "slot-only",
+            "--out",
+            str(v3_out),
+            "--markdown-out",
+            str(v3_md),
+        ]
+    )
+    v3_data = json.loads(v3_out.read_text(encoding="utf-8"))
+    assert len(v3_data["cells"]) == 2 and v3_md.is_file()

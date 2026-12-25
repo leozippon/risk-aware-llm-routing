@@ -401,6 +401,7 @@ def simulate_cluster(
     fallback_value: float = 0.0,
     serial_prefill_stall: bool = True,
     speed_scales: tuple[float, float] = (1.0, 1.0),
+    record_occupancy: bool = False,
 ) -> tuple[list[SimulatedRequest], dict]:
     """Run multi-replica paged continuous-batching simulation over an arrival trace."""
     if replicas < 1 or type(replicas) is not int:
@@ -433,6 +434,22 @@ def simulate_cluster(
     now = 0.0
     cursor = 0
     both_queued = both_full = both_pressured = 0.0
+    occ_traces: tuple[list[tuple[float, int, float]], list[tuple[float, int, float]]] = (
+        [(0.0, 0, 0.0)],
+        [(0.0, 0, 0.0)],
+    )
+
+    def record_step() -> None:
+        if not record_occupancy:
+            return
+        for j, pools in enumerate(all_pools):
+            run_tot = sum(len(p.active) for p in pools)
+            used_tot = math.fsum(p.used for p in pools)
+            trace = occ_traces[j]
+            if trace[-1][0] == now:
+                trace[-1] = (now, run_tot, used_tot)
+            else:
+                trace.append((now, run_tot, used_tot))
 
     def dispatch_to_tier(tier_idx: int, req: _ActiveRequest, cap: int) -> None:
         outcome = _lookup_outcome(req.row, tier_idx, cap)
@@ -451,18 +468,24 @@ def simulate_cluster(
         )
         best_pool.submit(req, outcome)
 
+    include_open = bool(getattr(policy, "needs_open_visits", False))
+    gate_cap_tot = replicas * tiers[GATE].capacity_mib
+    spec_cap_tot = replicas * tiers[SPECIALIST].capacity_mib
+    cap_tots = (gate_cap_tot, spec_cap_tot)
+
     def cluster_snapshot(at_time: float) -> ClusterSnapshot:
         states = []
         tok_totals = []
-        open_v = []
+        open_v: list[tuple[OpenVisit, ...]] = [(), ()]
         for j in (GATE, SPECIALIST):
             pools = all_pools[j]
             run_tot = sum(len(p.active) for p in pools)
             wait_tot = sum(len(p.waiting) for p in pools)
-            kv_frac = min(1.0, math.fsum(p.used for p in pools) / (replicas * tiers[j].capacity_mib))
+            kv_frac = min(1.0, math.fsum(p.used for p in pools) / cap_tots[j])
             states.append((run_tot, wait_tot, kv_frac))
             tok_totals.append(math.fsum(p.decoded_tokens_total for p in pools))
-            open_v.append(tuple(v for p in pools for v in p.open_visits()))
+            if include_open:
+                open_v[j] = tuple(v for p in pools for v in p.open_visits())
         return ClusterSnapshot(
             time=at_time,
             tier_states=(states[0], states[1]),
@@ -520,6 +543,7 @@ def simulate_cluster(
                     if p.admit():
                         admitted_any = True
             if not admitted_any:
+                record_step()
                 return
 
     def has_work() -> bool:
@@ -534,9 +558,10 @@ def simulate_cluster(
         if not math.isfinite(dt) or dt < 0 or (dt == 0 and not external):
             raise RuntimeError("simulation clock stalled with unfinished visits")
         if dt > 0:
-            snap_before = cluster_snapshot(now)
-            (_, g_wait, g_kv), (_, e_wait, e_kv) = snap_before.tier_states
-            g_full, e_full = g_kv >= NEAR_FULL, e_kv >= NEAR_FULL
+            g_wait = sum(len(p.waiting) for p in gate_pools)
+            e_wait = sum(len(p.waiting) for p in spec_pools)
+            g_full = (math.fsum(p.used for p in gate_pools) / gate_cap_tot) >= NEAR_FULL
+            e_full = (math.fsum(p.used for p in spec_pools) / spec_cap_tot) >= NEAR_FULL
             both_queued += dt * (g_wait > 0 and e_wait > 0)
             both_full += dt * (g_full and e_full)
             both_pressured += dt * ((g_wait > 0 or g_full) and (e_wait > 0 or e_full))
@@ -589,12 +614,17 @@ def simulate_cluster(
             cursor += 1
 
     ordered_results = [results[i] for i in range(len(events))]
+    gate_report = _aggregate_tier_report(gate_pools, now)
+    spec_report = _aggregate_tier_report(spec_pools, now)
+    if record_occupancy:
+        gate_report["occupancy_timeline"] = occ_traces[GATE]
+        spec_report["occupancy_timeline"] = occ_traces[SPECIALIST]
     telemetry = {
         "elapsed_seconds": now,
         "replicas": replicas,
         "tiers": {
-            "gate": _aggregate_tier_report(gate_pools, now),
-            "specialist": _aggregate_tier_report(spec_pools, now),
+            "gate": gate_report,
+            "specialist": spec_report,
         },
         "simultaneous": {
             key: {"seconds": val, "fraction": val / (now if now > 0 else 1.0)}
