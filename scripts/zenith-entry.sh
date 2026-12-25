@@ -177,6 +177,9 @@ export HF_HOME="$scratch/hf"
 exec >>"$ROUTING_RUN_DIR/stdout.log" 2>>"$ROUTING_RUN_DIR/stderr.log"
 cd -- "$run/checkout"
 export PYTHONPATH="$run/checkout/src${PYTHONPATH:+:$PYTHONPATH}"
+if [[ -d "$root/pydeps" && ! -L "$root/pydeps" ]]; then
+    export PYTHONPATH="$PYTHONPATH:$root/pydeps"
+fi
 
 if [[ -f SOURCE_REVISION && ! -L SOURCE_REVISION ]]; then
     cp -- SOURCE_REVISION "$ROUTING_RUN_DIR/SOURCE_REVISION"
