@@ -31,7 +31,7 @@ check_quota() {
     local used_bytes hard_bytes limit_bytes
     used_bytes=$(find /personal_fast_storage -mindepth 1 -maxdepth 1 -not -name '.snapshots' -print0 2>/dev/null | \
         xargs -0 -P 8 -I{} bash -c 'timeout 180 du -sxB1 "$1" 2>/dev/null | awk "NR==1 {print \$1}"' _ {} | \
-        awk '{s += $1} END {print s + 0}') ||
+        awk '{s += $1} END {printf "%.0f\n", s + 0}') ||
         die 'failed to measure /personal_fast_storage usage'
     [[ $used_bytes =~ ^[0-9]+$ ]] || die "unexpected du output: $used_bytes"
     hard_bytes=$((100 * 1024 * 1024 * 1024))
