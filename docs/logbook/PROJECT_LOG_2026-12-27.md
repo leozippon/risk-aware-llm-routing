@@ -31,3 +31,5 @@ Quota checks previously counted partial results when a storage scan timed out. T
 The integer solver accepted a constructed assignment one nanosecond beyond its deadline. The current solver rechecks every selected cap together against the model and fails on infeasibility. This post-solve check was added after the Zenith snapshots. All primary replay scores were unchanged.
 
 Ten further question and deadline reshuffles gave reserve-first 2.7 fewer timely correct answers on average than cap zero and 47.4 fewer misses. Joint planning averaged 0.2 more timely correct answers and 36.5 fewer misses. The [deadline analysis](../results/deadline-routing.md) reports the limits of these comparisons.
+
+Both initial low-priority submissions stopped at input loading. The launcher's legacy default panel lacked the held-out split. Deadline runs now select the complete panel and check both held-out files before submission. We combined the two planned comparisons into one six-policy protocol to share calibration and rotate all six orders evenly. Neither failed run contributes observations.

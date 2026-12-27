@@ -87,12 +87,11 @@ The modeled clock starts at prefill. The live clock starts at the simultaneous a
 
 ## Reproduction
 
-Set `DEV_RUN` and `HELDOUT_RUN` to the graded run directories and `PANEL` to the question panel. For the live commands, `STAGED_DEV_RUN` must refer to the development run available to the job. The launcher supplies the panel, model and judge locations. The comparison script expects a fetched, completed run.
+Set `DEV_RUN` and `HELDOUT_RUN` to the graded run directories and `PANEL` to the question panel. For the live commands, `STAGED_DEV_RUN` must refer to the development run available to the job. The launcher defaults to the complete panel under the study root and checks for both held-out files before submission. Use its `--panel-dir` option before `start` to override that location. The comparison script expects a fetched, completed run.
 
 ```bash
 python3 scripts/replay-deadlines.py --dev-run "$DEV_RUN" --heldout-run "$HELDOUT_RUN" --panel "$PANEL" --waves 26
-scripts/zenith-job.sh --gpus 1 start -- scripts/run-deadlines.py --dev-run "$STAGED_DEV_RUN" --waves 6 --seed 42
-scripts/zenith-job.sh --gpus 1 start -- scripts/run-deadlines.py --dev-run "$STAGED_DEV_RUN" --waves 6 --seed 42 --policies cap0 guarded reserve-first joint
+scripts/zenith-job.sh --gpus 1 start -- scripts/run-deadlines.py --dev-run "$STAGED_DEV_RUN" --waves 6 --seed 42 --policies cap0 cap512 idle guarded reserve-first joint
 python3 scripts/compare-deadlines.py "$ARTIFACTS"
 ```
 

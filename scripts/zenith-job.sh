@@ -22,7 +22,7 @@ Options (before subcommand):
   --image NAME               Zone 5 preset image (default: vllm:v0.22.0-cu129)
   --remote-root PATH         Personal GPFS study root (default: /personal_fast_storage/routing)
   --models-root PATH         Staged model weights root (default: /personal_fast_storage/routing-stage0-20261209/models)
-  --panel-dir PATH           Staged benchmark panel dir (default: /personal_fast_storage/routing-stage1/stage2-panel)
+  --panel-dir PATH           Staged benchmark panel (deadline runs default to REMOTE_ROOT/panel)
   --judge-dir PATH           Staged WASI judge dir (default: /personal_fast_storage/routing-stage1/judge-verified-v1)
   --mount-public-dataset     Attach read-only /public-dataset disk (bnp5k86ldnxyms6ognbdjvxm5)
   --quota-limit-gib N        Abort staging if /personal_fast_storage >= N GiB (default: 92, hard limit: 100)
@@ -62,7 +62,7 @@ gpus=
 image_name=vllm:v0.22.0-cu129
 remote_root=/personal_fast_storage/routing
 models_root=/personal_fast_storage/routing-stage0-20261209/models
-panel_dir=/personal_fast_storage/routing-stage1/stage2-panel
+panel_dir=
 judge_dir=/personal_fast_storage/routing-stage1/judge-verified-v1
 mount_public_dataset=0
 quota_limit_gib=92
@@ -143,6 +143,11 @@ case $mode in
                 fi
                 prev_arg=$a
             done
+        fi
+        if [[ $entry == scripts/run-deadlines.py ]]; then
+            panel_dir=${panel_dir:-$remote_root/panel}
+        else
+            panel_dir=${panel_dir:-/personal_fast_storage/routing-stage1/stage2-panel}
         fi
         # Auto-select 2 GPUs for live two-tier serving unless explicitly overridden.
         if [[ -z $gpus ]]; then
@@ -419,7 +424,11 @@ prepare_and_stage() {
     [[ -n $entrypoint ]] || die 'entrypoint exceeds Zenith 8192-char limit'
 
     # 6. Create remote run dir and upload code-only checkout.
-    dev_entry --prepare "$remote_root" "$remote_run" "$entry" "$models_root" >"$state/staging.log" 2>&1 ||
+    local -a assets=("$models_root")
+    if [[ $entry == scripts/run-deadlines.py ]]; then
+        assets+=("$panel_dir/manifest.json" "$panel_dir/heldout/questions.jsonl" "$panel_dir/heldout/labels.json" "$judge_dir")
+    fi
+    dev_entry --prepare "$remote_root" "$remote_run" "$entry" "${assets[@]}" >"$state/staging.log" 2>&1 ||
         die "could not prepare GPFS run dir; see $state/staging.log"
     compute zenith dev copy -rpt --chmod=D700,F600 \
         --exclude='.*' --exclude='__pycache__/' --exclude='*.egg-info/' \
