@@ -276,6 +276,10 @@ def test_v3_open_loop_runner_and_live_vs_simulation_comparison(tmp_path: Path) -
     assert comp["fidelity"]["decision_disagreements"] == 0
     assert comp["fidelity"]["referral_disagreements"] == 0
     assert comp["fidelity"]["decline_disagreements"] == 0
+    for metric in ("mean_ttft_seconds", "p95_ttft_seconds", "mean_tpot_seconds", "p95_tpot_seconds"):
+        assert comp["observed"][metric] is None
+        assert comp["simulated"][metric] > 0
+    assert comp["observed"]["mean_delay_seconds"] > 0
 
 
 def test_cli_entrypoints_end_to_end_on_synthetic_artifacts(tmp_path: Path) -> None:

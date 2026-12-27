@@ -46,13 +46,13 @@ class SimulatedRequest:
     arrival: float
     completed: float
     delay: float
-    ttft: float
+    ttft: float | None
     decision: Decision
     referred: bool
     declined: bool
     quality: float
     net_value: float
-    tpot: float = 0.0
+    tpot: float | None = 0.0
     decoded_tokens: int = 0
     decision_microseconds: float = 0.0
 
@@ -766,8 +766,8 @@ def summarize_simulation(
     served = [r for r in window_reqs if not r.declined]
     delays_all = sorted(r.delay for r in window_reqs)
     delays_served = sorted(r.delay for r in served)
-    ttfts_served = sorted(r.ttft for r in served)
-    tpots_served = sorted(r.tpot for r in served if r.decoded_tokens > 0)
+    ttfts_served = sorted(r.ttft for r in served if r.ttft is not None)
+    tpots_served = sorted(r.tpot for r in served if r.decoded_tokens > 0 and r.tpot is not None)
     decision_us = sorted(r.decision_microseconds for r in window_reqs)
 
     total_net = math.fsum(r.net_value for r in window_reqs)
@@ -809,10 +809,10 @@ def summarize_simulation(
         "served_p95_delay_seconds": _quantile(delays_served, 0.95),
         "served_p99_delay_seconds": _quantile(delays_served, 0.99),
         "served_cvar95_delay_seconds": _cvar(delays_served, 0.95),
-        "mean_ttft_seconds": fmean(ttfts_served) if ttfts_served else 0.0,
-        "p95_ttft_seconds": _quantile(ttfts_served, 0.95),
-        "mean_tpot_seconds": fmean(tpots_served) if tpots_served else 0.0,
-        "p95_tpot_seconds": _quantile(tpots_served, 0.95),
+        "mean_ttft_seconds": fmean(ttfts_served) if ttfts_served else None,
+        "p95_ttft_seconds": _quantile(ttfts_served, 0.95) if ttfts_served else None,
+        "mean_tpot_seconds": fmean(tpots_served) if tpots_served else None,
+        "p95_tpot_seconds": _quantile(tpots_served, 0.95) if tpots_served else None,
         "mean_decision_microseconds": fmean(decision_us),
         "p99_decision_microseconds": _quantile(decision_us, 0.99),
         "sla_seconds": sla_seconds,

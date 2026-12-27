@@ -447,7 +447,9 @@ def compare_live_and_simulated(
                 arrival=float(obs["arrival"]),
                 completed=float(obs["completed"]),
                 delay=float(obs["delay"]),
-                ttft=float(obs["delay"]),
+                # Non-streaming requests expose only the final response time.
+                ttft=None,
+                tpot=None,
                 decision=dec_obj,
                 referred=bool(obs.get("referred", False)),
                 declined=bool(obs.get("declined", False)),
