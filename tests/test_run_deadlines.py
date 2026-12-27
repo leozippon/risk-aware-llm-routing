@@ -1,13 +1,36 @@
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 from pathlib import Path
 
+import pytest
+
+from triage.dispatch import Offer
 from triage.physics import StepLaw
 
 script = Path(__file__).resolve().parents[1] / "scripts" / "run-deadlines.py"
 spec = importlib.util.spec_from_file_location("run_deadlines", script)
 runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
+
+
+def test_policy_selection_retains_defaults_and_rejects_duplicates():
+    required = ["--dev-run", "dev"]
+    defaults = runner.parse_args(required)
+    assert defaults.waves == 6 and defaults.seed == 42
+    assert defaults.policies == ("cap0", "cap512", "idle", "guarded")
+    names = ["cap0", "guarded", "reserve-first", "joint"]
+    assert runner.parse_args([*required, "--policies", *names]).policies == names
+    with pytest.raises(SystemExit) as exc:
+        runner.parse_args([*required, "--policies", *names, "joint"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("policy", ["reserve-first", "joint"])
+def test_wave_planners_use_development_scores(policy):
+    offers = [Offer("math", 16, 12, 1), Offer("math", 16, 12, 0.01)]
+    scores = {"math": {(0, 32): Fraction(4, 5), (0, 16): Fraction(1, 5)}}
+    assert runner.choose_plans(offers, policy, StepLaw(.02, .001), scores) == [(0, 32), None]
 
 
 def test_deadline_denominator_and_coverage():
@@ -26,6 +49,9 @@ def test_deadline_denominator_and_coverage():
 
 
 def test_clipped_request_and_offline_grading(monkeypatch, tmp_path):
+    clock = 0.0
+    monkeypatch.setattr(runner, "perf_counter", lambda: clock)
+
     class Prompt:
         end, eos, stops, blocked = 1, 2, (2,), (3,)
 
@@ -48,6 +74,8 @@ def test_clipped_request_and_offline_grading(monkeypatch, tmp_path):
             }
 
     def plan(offers, **kwargs):
+        nonlocal clock
+        clock += 0.02
         assert kwargs["guarded"]
         assert offers[0].prompt_zero == 3
         assert offers[0].prompt_think == 2
@@ -59,5 +87,6 @@ def test_clipped_request_and_offline_grading(monkeypatch, tmp_path):
         batch = runner.serve(Client(), pool, sample, [2, 6], "guarded", StepLaw(.02, .001), {})
     runner.grade(batch, {"a": {"answer": "2"}}, tmp_path)
     first, second = batch["rows"]
+    assert batch["decision_s"] == first["submitted_s"] == first["delay_s"] == 0.02
     assert first["correct"] and "answer" not in first
     assert second["declined"] and not second["correct"]

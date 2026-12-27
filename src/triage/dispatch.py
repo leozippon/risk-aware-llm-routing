@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 from . import benchmark, judge
@@ -21,12 +22,13 @@ class Offer:
 
 # Within each domain, options are ordered by development-panel yield.
 Menu = dict[str, list[tuple[int, int]]]
+Scores = dict[str, dict[tuple[int, int], Fraction]]
 REASONING_CAPS = (0, 512)
 
 
-def fit_menu(dev_run: Path) -> Menu:
-    """Learn an ordering offline. Count truncated correct answers as losses."""
-    menu = {}
+def fit_scores(dev_run: Path) -> Scores:
+    """Order by exact development hit rate, breaking ties by shorter cap plus window."""
+    scores = {}
     for domain, limit in benchmark.ANSWER_TOKENS.items():
         options = []
         panel = None
@@ -40,10 +42,15 @@ def fit_menu(dev_run: Path) -> Menu:
             while window <= limit:
                 hits = sum(r["correct"] and r["answer_tokens"] <= window for r in rows)
                 if hits:
-                    options.append((-hits, cap + bool(cap) + window, cap, window))
+                    options.append((-Fraction(hits, len(rows)), cap + bool(cap) + window, cap, window))
                 window *= 2
-        menu[domain] = [(cap, window) for _, _, cap, window in sorted(options)]
-    return menu
+        scores[domain] = {(cap, window): -loss for loss, _, cap, window in sorted(options)}
+    return scores
+
+
+def fit_menu(dev_run: Path) -> Menu:
+    """Use the development ranking without consulting held-out outcomes."""
+    return {domain: list(options) for domain, options in fit_scores(dev_run).items()}
 
 
 def plan_wave(

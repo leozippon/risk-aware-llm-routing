@@ -5,19 +5,22 @@ import json
 import os
 import random
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 
 from triage import benchmark, judge, serving
-from triage.dispatch import Offer, fit_menu, plan_wave
+from triage.dispatch import Offer, fit_scores, plan_wave
 from triage.physics import StepLaw
 
 SLOTS = 16
 POOL_MIB = 2601
 PAGES = int(POOL_MIB / (16 * 0.140625))
 POLICIES = ("cap0", "cap512", "idle", "guarded")
+WAVE_POLICIES = ("reserve-first", "joint")
+ALL_POLICIES = POLICIES + WAVE_POLICIES
 DEADLINES = (2, 6, 12)
 
 
@@ -44,7 +47,31 @@ def calibrate(client, pool):
     return StepLaw(first - slope, slope), probes
 
 
-def serve(client, pool, questions, deadlines, policy, law, menu):
+@cache
+def wave_planners():
+    """Load the optional solver only for runs that request wave optimization."""
+    from triage.wave import joint_plan, reserve_first
+
+    return {"reserve-first": reserve_first, "joint": joint_plan}
+
+
+def choose_plans(offers, policy, law, scores, pages=PAGES):
+    """Use the same decisions for live execution and replay."""
+    if policy in WAVE_POLICIES:
+        planner = wave_planners()[policy]
+        return planner(offers, scores=scores, step_law=law, slots=SLOTS, pages=pages)
+    if policy in ("idle", "guarded"):
+        return plan_wave(
+            offers, guarded=policy == "guarded", step_law=law, slots=SLOTS,
+            pages=pages, menu={domain: list(options) for domain, options in scores.items()},
+        )
+    if policy not in ("cap0", "cap512"):
+        raise ValueError(f"unknown deadline policy {policy!r}")
+    cap = 0 if policy == "cap0" else 512
+    return [(cap, benchmark.ANSWER_TOKENS[o.domain]) for o in offers]
+
+
+def serve(client, pool, questions, deadlines, policy, law, scores):
     def complete(body, domain):
         result = client.complete(body, domain)
         return result, perf_counter() - start
@@ -59,14 +86,7 @@ def serve(client, pool, questions, deadlines, policy, law, menu):
         )
         for q, deadline in zip(questions, deadlines, strict=True)
     ]
-    if policy in ("idle", "guarded"):
-        plans = plan_wave(
-            offers, guarded=policy == "guarded", step_law=law, slots=SLOTS,
-            pages=PAGES, menu=menu,
-        )
-    else:
-        cap = 0 if policy == "cap0" else 512
-        plans = [(cap, benchmark.ANSWER_TOKENS[q["domain"]]) for q in questions]
+    plans = choose_plans(offers, policy, law, scores)
     decision_s = perf_counter() - start
     rows, pending = [], []
     for q, offer, plan in zip(questions, offers, plans, strict=True):
@@ -132,12 +152,25 @@ def save(path, data):
     partial.replace(path)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--waves", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dev-run", type=Path, required=True)
-    args = parser.parse_args()
+    parser.add_argument("--policies", nargs="+", choices=ALL_POLICIES, default=POLICIES)
+    args = parser.parse_args(argv)
+    if len(set(args.policies)) != len(args.policies):
+        parser.error("duplicate policy in --policies")
+    if args.waves < 1:
+        parser.error("waves must be positive")
+    return args
+
+
+def main():
+    args = parse_args()
+    policies = tuple(args.policies)
+    if any(name in WAVE_POLICIES for name in policies):
+        wave_planners()  # Load dependencies before starting the server or timing any wave.
     out = Path(os.environ["ROUTING_RUN_DIR"]).resolve(strict=True)
     panel = Path(os.environ["ROUTING_PANEL_DIR"])
     judge_dir = Path(os.environ["ROUTING_JUDGE_DIR"]).resolve(strict=True)
@@ -146,10 +179,10 @@ def main():
         raise RuntimeError(f"WASI judge probe failed: {smoke.diagnostic}")
     questions, digest = benchmark.load_questions(panel, heldout=True)
     labels, _ = benchmark.load_labels(panel, heldout=True)
-    if not 1 <= args.waves <= len(questions) // SLOTS:
-        parser.error("waves must fit the heldout panel without replacement")
+    if args.waves > len(questions) // SLOTS:
+        raise ValueError("waves must fit the heldout panel without replacement")
     random.Random(args.seed).shuffle(questions)
-    menu = fit_menu(args.dev_run)
+    scores = fit_scores(args.dev_run)
     spec = {
         "tier": "specialist", "weights": Path(os.environ["ROUTING_SPECIALIST_WEIGHTS"]),
         "port": 8000, "device": os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0],
@@ -157,8 +190,8 @@ def main():
         "kv_cache_bytes": POOL_MIB * 1024**2,
     }
     report = {"seed": args.seed, "question_digest": digest, "slots": SLOTS, "pages": PAGES,
-              "waves": args.waves, "complete": False}
-    batches = {name: [] for name in POLICIES}
+              "waves": args.waves, "policies": policies, "complete": False}
+    batches = {name: [] for name in policies}
     with serving.managed_servers([spec]) as (clients, check_alive), ThreadPoolExecutor(SLOTS) as pool:
         client = clients[0]
         law, probes = calibrate(client, pool)
@@ -168,11 +201,11 @@ def main():
             offset = wave * SLOTS
             sample = questions[offset:offset + SLOTS]
             deadlines = [DEADLINES[i % len(DEADLINES)] for i in range(offset, offset + SLOTS)]
-            order = wave % len(POLICIES)
+            order = wave % len(policies)
             paired = []
-            for name in POLICIES[order:] + POLICIES[:order]:
+            for name in policies[order:] + policies[:order]:
                 check_alive()
-                paired.append(serve(client, pool, sample, deadlines, name, law, menu))
+                paired.append(serve(client, pool, sample, deadlines, name, law, scores))
             for batch in paired:
                 grade(batch, labels, judge_dir)
                 batches[batch["policy"]].append(batch)
