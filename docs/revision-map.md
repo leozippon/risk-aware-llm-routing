@@ -2,6 +2,8 @@
 
 This map tracks the original review comments, the current models and the limits of the evidence. The [formulation](problem-formulation.md), [proofs](theory-proofs.md) and [results](results/) replace neural prediction and distributional RL with a fluid relaxation, resource pricing and direct serving measurements. Historical routing experiments address average welfare. The deadline problem has a separate model and feasibility test.
 
+For DE-1 through DE-3, the [deadline study](results/deadline-routing.md) connects an exact per-replica feasibility test to a joint optimization benchmark and six live policies. Adaptive service eliminated late completions on 96 offers while matching immediate service on timely correctness and losing four valid answers on time. The individual choices fit together in every live wave. Evidence for the effects of binding capacity constraints comes from replay.
+
 ## Department Editor mandates
 
 | Mandate | Concern in initial submission | Response and scope |

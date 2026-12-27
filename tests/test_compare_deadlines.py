@@ -23,8 +23,9 @@ def test_paired_waves_and_missing_pairs(tmp_path, configured):
                            completion_tokens=0)
                 if not decline:
                     row.update(correct=j <= wave if policy == "guarded" else j == 0,
+                               parse_status="invalid" if policy == "guarded" and j == 15 else "valid",
                                completion_tokens=8, grade="exact", cap=512 if policy == "cap512" else 0,
-                               final_window=64, delay_s=13 if policy == "idle" else 2)
+                               final_window=64, delay_s=13 if policy == "idle" or (policy == "cap0" and j == 15) else 2)
                 rows.append(row)
             batch = dict(policy=policy, rows=rows, decision_s=0.01, wall_s=14)
             batches.append(batch)
@@ -40,6 +41,9 @@ def test_paired_waves_and_missing_pairs(tmp_path, configured):
     guarded = evidence["results"]["guarded"]
     assert guarded["correct_on_time"] == 15
     assert guarded["misses_including_declines"] == 6
+    assert guarded["valid_on_time"] == 84
+    assert guarded["invalid_on_time"] == guarded["late_cap0_to_invalid_on_time"] == 6
+    assert evidence["contrasts"]["guarded_vs_cap0"]["valid_on_time"]["losses"] == 6
     assert guarded["by_deadline_s"][2]["offered"] == 32
     assert guarded["generated_tokens"] == 90 * 8
     hits = evidence["contrasts"]["guarded_vs_cap0"]["correct_on_time"]
@@ -49,6 +53,7 @@ def test_paired_waves_and_missing_pairs(tmp_path, configured):
     if configured:
         assert set(evidence["contrasts"]) == {"guarded_vs_cap0", "reserve-first_vs_cap0", "joint_vs_cap0"}
     else:
+        assert guarded["action_mismatches_vs_idle"] == 6
         misses = evidence["contrasts"]["guarded_vs_idle"]["misses_including_declines"]
         assert (misses["wins"], misses["losses"]) == (90, 0)
         assert misses["delta_pp"] == -93.75

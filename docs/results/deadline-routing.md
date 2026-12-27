@@ -2,7 +2,7 @@
 
 A service facing a burst has two decisions. How much of the batch can it promise to finish, and which requests merit extra reasoning? A short answer can be late because another request took the last available slot, occupied the last free pages, or slowed every shared decode step. Even with plenty of memory, giving the first request its best feasible answer can leave no time for the next one.
 
-Our primary outcome is correct answers returned by each request's deadline divided by all offered requests. A wrong, unparseable, late or declined answer scores zero. We report deadline misses separately, counting both late completions and declines. This prevents a policy from improving its service level by refusing work. Served P95 describes the latency of the responses it actually sent.
+Our primary outcome is correct answers returned by each request's deadline divided by all offered requests. A wrong, unparseable, late or declined answer scores zero. We count late completions and declines as deadline misses. A response that arrives in time can still fail the required answer format. After observing this failure in the live run, we added a separate count of valid answers on time. It includes parseable wrong answers. Served P95 describes the latency of the responses actually sent.
 
 ## From one insertion to a whole burst
 
@@ -53,6 +53,37 @@ The [live runner](../../scripts/run-deadlines.py) and [replay](../../scripts/rep
 | Reserve-first | Reserve short answers and then spend spare capacity on upgrades. |
 | Joint | Optimize all reservations together using the integer program. |
 
+## Live results
+
+The low-priority Zenith run at `b4647d0` served Qwen3-8B with vLLM 0.22.0 on one A100-80GB. Six waves supplied 96 distinct questions, 32 per deadline. Rotating the policy order put each policy first once. All 576 executions completed without declines or service errors. The common arrival clock includes prompt rendering, planning, submission and HTTP completion. Grading runs outside this clock. The decision column includes tokenization and planning for an entire wave. The independent-choice shortcut was added after this run.
+
+| Policy | Correct on time | Valid on time | Late | Invalid on time | Output tokens | Served P95, s | Mean decision, ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Cap zero | 35 | 84 | 11 | 1 | 6,796 | 7.49 | 18.49 |
+| Cap 512 | 13 | 25 | 69 | 2 | 58,547 | 23.49 | 18.26 |
+| Idle | 35 | 80 | 0 | 16 | 16,407 | 10.15 | 18.45 |
+| Guarded | 35 | 80 | 0 | 16 | 16,407 | 10.22 | 18.94 |
+| Reserve-first | 35 | 80 | 0 | 16 | 16,407 | 10.29 | 19.62 |
+| Joint | 35 | 80 | 0 | 16 | 16,407 | 10.28 | 27.93 |
+
+All four adaptive policies chose identical reasoning caps and answer windows on every question. Their lengths, parse outcomes and correctness also matched request by request. All 11 late cap-zero responses were code answers, two of them correct. Under adaptive service all 11 arrived on time with an unclosed code fence. Four more questions lost a valid timely answer and none gained one. Ignoring deadlines, cap 512 led with 46 correct answers, ahead of cap zero at 37 and each adaptive policy at 35.
+
+Compared with cap zero, each adaptive policy gained timely correctness on three questions and lost it on three. Across six paired waves, the mean change was 0 percentage points with an exploratory 95% Student interval of [−9.28, +9.28]. Changes in timely validity and misses were −4.17 [−9.52, +1.19] and −11.46 [−24.19, +1.27] percentage points. These intervals use five degrees of freedom. One allocation and six waves give little precision for differences between policies.
+
+The service contract determines how to value these changes. Award one unit per timely correct response, charge \(\lambda\) for a missed deadline, \(g\) for an invalid response on time and \(c\) per output token. The two penalties apply to disjoint outcomes. On these 96 offers, each adaptive policy gained
+\[
+11\lambda-15g-9{,}611c
+\]
+relative to cap zero. Equal positive penalties favor immediate answers for every nonnegative token price. A contract that rewards completion alone can favor incomplete code.
+
+### Why the planners agreed
+
+Probes generating 256 tokens per stream took 4.6811 seconds for one stream and 5.1470 seconds for 16. These effective rates of 54.69 and 49.74 tokens per second made the individual winners feasible together at their full caps in all six waves. The smallest deadline slack in each wave ranged from 0.419 to 1.492 seconds. The critical multiplier \(s^*\) ranged from 1.151 to 1.188. This explains why coordinating choices could not raise the modeled score.
+
+At the same measured rates the individual winners fit in all 26 evaluation waves, occupying 226–404 of 1,156 pages with \(s^*\) between 1.136 and 1.188. At the historical rates below they fit in only one of 26 waves, with \(s^*\) between 0.935 and 1.001. The live comparison therefore leaves the value of joint planning under contention open. A discriminating trial would use new questions, vary deadlines across the individual plan's feasibility boundary and record how often the policies actually disagree.
+
+Using the live calibration to replay the same 96 offers predicted 37 timely correct answers, 85 valid on time and 10 misses for cap zero. The corresponding predictions were 10, 25 and 69 for cap 512 and 35, 80 and zero for each adaptive policy. The replay uses historical generations and rates from the tested allocation. It does not measure forecasting accuracy on a new allocation.
+
 ## Replay results
 
 The replay uses 26 full waves, leaving four questions unused. All prefills run before decode at 60 microseconds per prompt token. An independent event calendar advances between observed completion lengths and checks pages before simultaneous releases. Clipping assumes the recorded generation prefix survives the shorter answer window and counts a truncated answer as wrong. Actual decoding can change with batching. The calendar excludes network, tokenization and planning time.
@@ -70,9 +101,21 @@ We fit the step law at [47.2 and 39.8 tokens per second](../problem-formulation.
 
 All nominal misses for the three reservation policies were declines. Reserve-first preserved coverage but truncated 66 recorded answers, including 29 that were originally correct. It assigned thinking to 42 requests, compared with 80 under guarded admission and 53 under joint planning. Reserve-first captured 122.31 of the joint optimizer's 125.76 expected correct answers on the development score. This ratio describes one sample and offers no approximation guarantee.
 
+At fitted speed the counts of valid answers on time were 356 for cap zero, 10 for cap 512, 313 for idle, 308 for guarded, 347 for reserve-first and 345 for joint. The replay treats every shortened generation as invalid. This assumption can understate validity if a shorter generation still contains a complete answer.
+
 At one quarter of the page budget, the observed-length calendar overflowed in 14 of 26 waves for cap zero and idle and in all waves for cap 512. The replay cannot score those policies without deciding how to queue or evict. Guarded, reserve-first and joint had zero overflows, with 125, 130 and 134 timely correct answers and 55, 35 and 34 misses respectively. The smaller pool is a mathematical stress test. A serving engine may require a larger pool to boot.
 
 The data also show when the choice changes. If a miss costs \(c\) correct answers in addition to the lost credit, nominal joint planning beats reserve-first for \(c<4/13\) and loses for \(c>4/13\). With unexpected 40% longer steps, cap zero beats both on both counts. Replanning with the slower coefficients gives reserve-first and joint 120 timely correct answers and no misses. Cap zero earns 128 with 65 misses. The observed crossover is then \(8/65\). These are sensitivity calculations on the same waves, with no inference about population thresholds.
+
+### Who can benefit from clipping?
+
+Hold admissions, prompt templates, reasoning and prefill time fixed. Suppose the original lengths \(z_i\) and clipped lengths \(y_i\le z_i\) both fit in memory. Keep the original quality for an uncut answer and give zero credit to a cut answer. For an uncut request \(i\), the time saved is exactly
+\[
+\beta\sum_j\left[\min(z_i,z_j)-\min(z_i,y_j)\right].
+\]
+Subtracting the two completion times cancels prefill and \(\alpha z_i\). Each term is nonnegative. A cut request cannot rescue itself. The net change in timely correctness is the number of uncut correct responses moved across their deadlines minus the number of cut responses previously correct and on time. When \(\beta=0\), clipping cannot help at fixed admissions. It may still allow a different set of requests or reasoning choices.
+
+The [decomposition](../../src/triage/clipping.py) compares each policy with itself using full answer windows. At the historical rates on 26 waves, idle rescued 10 and lost one, guarded rescued zero and lost three, reserve-first rescued zero and lost four, and joint rescued zero and lost three. In the six-wave replay at the live rates, each adaptive policy rescued zero and lost one. These comparisons isolate answer clipping under the replay assumptions. The live comparison against cap zero also changes reasoning and prompt templates.
 
 ### Sensitivity to request order
 
@@ -87,7 +130,7 @@ To test how much depends on the particular pairing of requests and deadlines, we
 | Reserve-first | 134.8 (128–142) | 0 (0–0) | 120.9 (114–125) |
 | Joint | 137.7 (131–143) | 10.9 (7–17) | 120.0 (112–126) |
 
-Relative to cap zero, reserve-first changed timely correctness by −11 to +3 answers, winning twice, tying once and losing seven times. Joint changed it by −5 to +3, winning seven times, tying once and losing twice. Both reduced misses on all ten assignments. The strongest evidence concerns avoiding late or declined responses. Cap zero remains a strong choice for timely correctness alone.
+Relative to cap zero, reserve-first changed timely correctness by −11 to +3 answers, winning twice, tying once and losing seven times. Joint changed it by −5 to +3, winning seven times, tying once and losing twice. Both reduced misses on all ten assignments. Valid responses on time averaged 365.6 for cap zero, 354.2 for reserve-first and 352.0 for joint. The reduced miss count came with fewer valid answers on average.
 
 ### Deployment boundary
 
@@ -103,8 +146,9 @@ Set `DEV_RUN` and `HELDOUT_RUN` to the graded run directories and `PANEL` to the
 
 ```bash
 python3 scripts/replay-deadlines.py --dev-run "$DEV_RUN" --heldout-run "$HELDOUT_RUN" --panel "$PANEL" --waves 26
+python3 scripts/replay-deadlines.py --dev-run "$DEV_RUN" --heldout-run "$HELDOUT_RUN" --panel "$PANEL" --waves 6 --step 0.01816424437565729 --slope 0.00012132230331189931
 scripts/zenith-job.sh --gpus 1 start -- scripts/run-deadlines.py --dev-run "$STAGED_DEV_RUN" --waves 6 --seed 42 --policies cap0 cap512 idle guarded reserve-first joint
 python3 scripts/compare-deadlines.py "$ARTIFACTS"
 ```
 
-For the reshuffles, run the replay once with each integer `--seed` from 43 through 52. For the slower forecast, use the replay flags `--step 0.02929335945263038 --slope 0.00036765749652215897` and read the duration factor 1 rows. The other duration factors apply additional shocks.
+The second command replays the live calibration. Change its wave count to 26 for the full panel comparison. Inspect `full_pool_idle_diagnostics` for feasibility and `clipping_effects` for the within-policy changes. For the reshuffles, run the first command once with each integer `--seed` from 43 through 52. For the slower forecast, use the replay flags `--step 0.02929335945263038 --slope 0.00036765749652215897` and read the duration factor 1 rows. The other duration factors apply additional shocks.
