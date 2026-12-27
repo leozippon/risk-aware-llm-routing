@@ -24,6 +24,18 @@ The fast alternative, **reserve-first**, assigns the shortest feasible positive-
 
 The first-pass choice matters even for two arrivals. With prompt lengths eight, step time \((1+N)/32\) seconds and deadlines 2.3 and 1.8 seconds, the first request can take 32 tokens alone for estimated value 0.7. Adding a 16-token second request would push the first past 2.3 seconds. Two 16-token answers can both finish in about 1.501 seconds, for combined value \(0.6+0.3=0.9\). The [exhaustive tests](../../tests/test_wave.py) include this example.
 
+### When independent choices are optimal
+
+Let \(a_i^0\) maximize development yield among actions that can serve request \(i\) alone, breaking ties toward fewer output tokens. Decline is available at zero value and zero work. Every action in any feasible batch is feasible alone because removing streams only frees slots and pages and shortens processing. Hence \(\sum_i v_{a_i^0}\) bounds every batch score from above.
+
+If the vector of individual choices passes one joint feasibility test, it attains that bound. It also minimizes total reserved tokens among all maximizers since each request must attain its own maximum. Guarded admission makes the same choices with the same tie order. Indeed, each incoming winner fits the already chosen subset. An infeasible vector need not imply a strict loss if some requests have tied alternatives. With unique individual maxima, failure does imply a strict loss for a finite menu. This gives an exact early exit for [joint planning](../../src/triage/wave.py). Reserve-first may take a different path because its short initial reservations can use a different prompt template.
+
+For fixed choices that fit the slot and page limits, write \(P\) for their total prefill time and multiply every decode step duration by a common factor \(s>0\). The exact boundary for this vector is
+\[
+s^*=\min_{i\ \mathrm{served}}\frac{D_i-P}{\alpha x_i+\beta\sum_{j\ \mathrm{served}}\min(x_i,x_j)}.
+\]
+An empty plan has infinite tolerance. For a nonempty plan, substituting into each deadline row proves feasibility precisely when \(s\le s^*\). At \(s=1\) a value above one measures the slowdown the plan can absorb. A single unusually tight deadline can set the limit even when most answers have ample slack. On a finite fixed menu the optimal batch score is a nonincreasing step function of \(s\), since each vector leaves the feasible set at its own boundary. The chosen vector can change as the speed changes. Its tolerance is not a bound for a different plan.
+
 ## Experimental design
 
 We use the specialist alone to isolate depth and admission. The [separate upgrade study](answer-upgrades.md) asks whether to replace an already available gate answer. The [graded panels](answer-elicitation.md) contain 420 development and 420 disjoint evaluation questions across math, multiple choice and code. This is a new analysis of a previously examined evaluation panel. It has no untouched confirmation split.
@@ -45,7 +57,7 @@ The [live runner](../../scripts/run-deadlines.py) and [replay](../../scripts/rep
 
 The replay uses 26 full waves, leaving four questions unused. All prefills run before decode at 60 microseconds per prompt token. An independent event calendar advances between observed completion lengths and checks pages before simultaneous releases. Clipping assumes the recorded generation prefix survives the shorter answer window and counts a truncated answer as wrong. Actual decoding can change with batching. The calendar excludes network, tokenization and planning time.
 
-We fit the step law at [47.2 and 39.8 tokens per second](../problem-formulation.md#coupled-dual-resource-serving-physics) for one and 16 streams. The table gives correct answers on time and misses, each out of 416. The speed shocks occur after planning. Planning times are local per-wave means from one run and exclude offline menu fitting.
+We fit the step law at [47.2 and 39.8 tokens per second](../problem-formulation.md#coupled-dual-resource-serving-physics) for one and 16 streams. The table gives correct answers on time and misses, each out of 416. The speed shocks occur after planning. Planning times are local per-wave means from one run and exclude offline menu fitting. The timing run preceded the independent-choice shortcut.
 
 | Policy | Fitted time | 20% shorter steps | 40% longer steps | Mean plan, ms |
 |---|---:|---:|---:|---:|

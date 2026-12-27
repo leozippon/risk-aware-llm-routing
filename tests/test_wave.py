@@ -8,6 +8,23 @@ from triage.physics import DEFAULT_PREFILL_RATE, StepLaw
 from triage.wave import joint_plan, reserve_first
 
 
+def test_joint_skips_milp_when_shortest_individual_maximizers_fit(monkeypatch) -> None:
+    def unexpected_solve(*args, **kwargs):
+        raise AssertionError("the separable optimum already fits")
+
+    monkeypatch.setattr("triage.wave.milp", unexpected_solve)
+    offers = [Offer("math", 8, 8, 1), Offer("mc", 8, 8, 1), Offer("code", 8, 8, 1)]
+    # Deliberately unsorted. The improvement over 1/2 is smaller than a float ulp.
+    best = Fraction(1, 2) + Fraction(1, 10**20)
+    scores = {
+        "math": {(0, 32): best, (0, 8): Fraction(1, 2), (0, 16): best},
+        "mc": {(512, 16): Fraction(1), (0, 16): Fraction(1, 3)},
+        "code": {(0, 16): Fraction(0)},
+    }
+    plan = joint_plan(offers, scores=scores, slots=2, pages=4, step_law=StepLaw(0.02, 0))
+    assert plan == [(0, 16), (0, 16), None]
+
+
 def test_joint_must_not_dispatch_a_wave_one_nanosecond_late() -> None:
     # Two simultaneous completions take 1.50096 s with the 16-token prefill.
     offers = [Offer("math", 8, 8, 1.500959999)] * 2

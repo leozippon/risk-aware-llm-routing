@@ -74,17 +74,44 @@ def joint_plan(
     The entire wave is available before any prefills. Tied objectives prefer
     fewer reserved output tokens. Decline means selecting no option for an offer.
     """
-    plans: list[tuple[int, int] | None] = [None] * len(offers)
     options = []
+    independent = {}
     for i, offer in enumerate(offers):
+        best = None
         for (cap, window), score in scores[offer.domain].items():
             p = offer.prompt_think if cap else offer.prompt_zero
             x = cap + bool(cap) + window
-            if (p + x + 15) // 16 > pages:
+            if score <= 0 or (p + x + 15) // 16 > pages:
                 continue
             if p / DEFAULT_PREFILL_RATE + (step_law.step + step_law.slope) * x <= offer.deadline:
+                rank = (-score, x, cap, window)
+                if best is None or rank < best:
+                    best = rank
+                    independent[i] = len(options)
                 options.append((i, (cap, window), p, x, score))
-    if not options:
+
+    def checked_plan(columns):
+        plans: list[tuple[int, int] | None] = [None] * len(offers)
+        selected = []
+        for col in columns:
+            i, action, p, x, _ = options[col]
+            plans[i] = action
+            selected.append(Incumbent(p, x, offers[i].deadline))
+        if selected:
+            pause = sum(job.tokens for job in selected) / DEFAULT_PREFILL_RATE
+            candidate = selected.pop()
+            bound = max_output_cap(
+                selected, prompt_tokens=candidate.tokens, output_limit=candidate.remaining,
+                deadline=candidate.deadline, prefill=pause, slots=slots, pages=pages, step_law=step_law,
+            )
+            if bound < candidate.remaining:
+                return None
+        return plans
+
+    # The sum of individual maxima bounds every joint plan. If their shortest
+    # maximizers fit together, they also minimize tokens among all optima.
+    plans = checked_plan(independent.values())
+    if plans is not None:
         return plans
 
     indices, _, prompts, lengths, rewards = zip(*options)
@@ -123,20 +150,8 @@ def joint_plan(
     )
     if not result.success:
         raise RuntimeError(f"joint wave optimization failed: {result.message}")
-    # A solver's feasibility tolerance can hide a missed deadline. Recheck
-    # all selected caps together with the full prefill pause before dispatch.
-    selected = []
-    for col in np.flatnonzero(result.x > 0.5):
-        i, action, p, x, _ = options[col]
-        plans[i] = action
-        selected.append(Incumbent(p, x, offers[i].deadline))
-    if selected:
-        pause = sum(job.tokens for job in selected) / DEFAULT_PREFILL_RATE
-        candidate = selected.pop()
-        bound = max_output_cap(
-            selected, prompt_tokens=candidate.tokens, output_limit=candidate.remaining,
-            deadline=candidate.deadline, prefill=pause, slots=slots, pages=pages, step_law=step_law,
-        )
-        if bound < candidate.remaining:
-            raise RuntimeError("joint wave optimizer returned an infeasible plan")
+    # A solver's feasibility tolerance can hide a missed deadline.
+    plans = checked_plan(np.flatnonzero(result.x > 0.5))
+    if plans is None:
+        raise RuntimeError("joint wave optimizer returned an infeasible plan")
     return plans
