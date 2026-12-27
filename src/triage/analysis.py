@@ -9,7 +9,7 @@ import math
 from statistics import fmean
 from typing import Any
 
-from .benchmark import DOMAINS, PartitionSpec, classify_prompt, fit_partition
+from .benchmark import DOMAINS, PartitionSpec, _prompt_row_priority, classify_prompt, fit_partition
 from .physics import GATE, SPECIALIST, TIERS, TierPhysics, VisitMoments
 from .serving import CAPS, GATE_THRESHOLD
 
@@ -404,8 +404,8 @@ def pair_panel_rows(
         item = grouped[qid]
         if not item["gate"] or not item["specialist"]:
             raise ValueError(f"question {qid!r} is missing gate or specialist observations")
-        gate_first = next(iter(item["gate"].values()))
-        spec_first = next(iter(item["specialist"].values()))
+        gate_first = min(item["gate"].values(), key=_prompt_row_priority)
+        spec_first = min(item["specialist"].values(), key=lambda row: (int(row["cap"]) != 0, int(row["cap"])))
         p_gate = int(gate_first["prompt_tokens"])
         p_spec = int(spec_first["prompt_tokens"])
         item["prompt_tokens"] = (p_gate, p_spec)
@@ -439,11 +439,13 @@ def summarize_panel(
 
     q_text = _question_map(questions)
     enriched_for_fit: list[dict[str, Any]] = []
-    gate_prompts_by_id: dict[str, int] = {}
+    gate_rows_by_id: dict[str, Mapping[str, Any]] = {}
     for row in rows:
         qid = str(row["id"])
-        if row["tier"] == "gate" and qid not in gate_prompts_by_id:
-            gate_prompts_by_id[qid] = int(row["prompt_tokens"])
+        if row["tier"] == "gate" and (
+            qid not in gate_rows_by_id or _prompt_row_priority(row) < _prompt_row_priority(gate_rows_by_id[qid])
+        ):
+            gate_rows_by_id[qid] = row
 
     for row in rows:
         qid = str(row["id"])
@@ -452,7 +454,7 @@ def summarize_panel(
             {
                 **row,
                 "question": text,
-                "gate_prompt_tokens": gate_prompts_by_id.get(qid, int(row["prompt_tokens"])),
+                "gate_prompt_tokens": int(gate_rows_by_id.get(qid, row)["prompt_tokens"]),
             }
         )
 

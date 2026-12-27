@@ -174,3 +174,23 @@ def test_summarize_panel_and_pair_rows_across_all_partitions() -> None:
     paired = pair_panel_rows(rows, questions=questions)
     assert len(paired) == 36
     assert set(paired[0]["specialist"]) == {"0", "512", "4096"}
+
+
+def test_prompt_selection_is_independent_of_row_order() -> None:
+    rows, questions = _synthetic_panel_rows()
+    for row in rows:
+        row["prompt_tokens"] += row["cap"]
+
+    for omit_zero in (False, True):
+        panel = [r for r in rows if not (omit_zero and r["tier"] == "gate" and r["cap"] == 0)]
+        expected_cap = 512 if omit_zero else 0
+        for scheme in ("geometry", "domain_length"):
+            summaries = [summarize_panel(order, questions=questions, partition=scheme)["partition"]
+                         for order in (panel, list(reversed(panel)))]
+            assert summaries[0] == summaries[1]
+            paired = [pair_panel_rows(order, questions=questions) for order in (panel, list(reversed(panel)))]
+            assert [(r["id"], r["prompt_tokens"]) for r in paired[0]] == [
+                (r["id"], r["prompt_tokens"]) for r in paired[1]
+            ]
+            for item in paired[0]:
+                assert item["prompt_tokens"][0] == item["gate"][str(expected_cap)]["prompt_tokens"]

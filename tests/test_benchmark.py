@@ -155,3 +155,15 @@ def test_build_write_load_panel_and_tamper_detection(tmp_path: Path) -> None:
     (panel_dir / "dev" / "questions.jsonl").write_bytes(b"{}\n")
     with pytest.raises(ValueError, match="SHA-256"):
         load_questions(panel_dir, heldout=False)
+
+
+def test_partition_prefers_canonical_gate_prompt() -> None:
+    rows = [
+        {"id": "q", "domain": "math", "question": "Solve.", "tier": tier, "cap": cap, "prompt_tokens": tokens}
+        for tier, cap, tokens in (("specialist", 0, 900), ("gate", 512, 200), ("gate", 0, 100))
+    ]
+    for scheme in ("geometry", "domain_length"):
+        for panel, expected in ((rows, 100), (rows[:2], 200)):
+            for order in (panel, list(reversed(panel))):
+                assert list(fit_partition(scheme, order).medians.values()) == [float(expected)]
+        assert list(fit_partition(scheme, [rows[0]]).medians.values()) == [900.0]

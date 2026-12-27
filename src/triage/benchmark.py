@@ -139,6 +139,17 @@ def detect_prompt_shape(question: str) -> str:
     return "symbolic_stem"
 
 
+def _prompt_row_priority(row: Mapping[str, Any]) -> tuple[int, int, int]:
+    """Prefer gate cap 0, then the smallest available gate cap."""
+    if row.get("tier") != "gate":
+        return (1, 0, 0)
+    cap = row.get("cap")
+    if cap is None:
+        return (0, 2, 0)
+    cap = int(cap)
+    return (0, 0 if cap == 0 else 1, cap)
+
+
 def fit_partition(scheme: str, dev_rows: Sequence[Mapping[str, Any]]) -> PartitionSpec:
     """Calibrate deterministic prompt-length medians on dev rows only (zero neural weights)."""
     if scheme not in PARTITION_SCHEMES:
@@ -153,6 +164,7 @@ def fit_partition(scheme: str, dev_rows: Sequence[Mapping[str, Any]]) -> Partiti
         raise ValueError(f"fit_partition({scheme!r}) requires nonempty dev rows")
 
     by_id: dict[str, tuple[str, int]] = {}
+    priorities: dict[str, tuple[int, int, int]] = {}
     for row in dev_rows:
         qid = str(row["id"])
         pt = row.get("prompt_tokens")
@@ -172,9 +184,10 @@ def fit_partition(scheme: str, dev_rows: Sequence[Mapping[str, Any]]) -> Partiti
             if domain not in DOMAINS:
                 raise ValueError(f"row {qid!r} has invalid domain {domain!r}")
             group = str(domain)
-        # Deduplicate across multi-cap/tier rows by keeping deterministic gate/first prompt_tokens.
-        if qid not in by_id or row.get("tier") == "gate":
+        priority = _prompt_row_priority(row)
+        if qid not in by_id or priority < priorities[qid]:
             by_id[qid] = (group, p_val)
+            priorities[qid] = priority
 
     buckets: dict[str, list[int]] = defaultdict(list)
     for group, p_val in by_id.values():

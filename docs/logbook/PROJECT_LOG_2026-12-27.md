@@ -9,3 +9,7 @@ For live evaluation we chose simultaneous waves with 2, 6 and 12 second deadline
 ## Corrections to the earlier evidence
 
 The earlier live and simulated rankings differ for stationary JSQ and slot-only routing. Historical accuracy included the assigned fallback value on declined requests. The [policy report](../results/policy-benchmark.md) now distinguishes welfare, correct answers, coverage and drain-dependent goodput. The [review map](../revision-map.md) identifies open questions. The non-streaming runner now emits null for time to first token and time per output token because it observes only completion time.
+
+## Prompt calibration
+
+Partition fitting and classification now use the same gate prompt. Reversing graded rows no longer moves the median. Rerunning both [phase maps](../results/phase-diagram.md) changed nine development and seven held-out assignments. The separately fitted information values have small reversals at some loads.
