@@ -1,0 +1,7 @@
+# December 27, 2026
+
+## Deadlines on one replica
+
+Audited the pooled benchmark against the per-replica service assumptions. A request may fit the pooled free space while exceeding every individual replica's free space. The new admission solver checks residual time and paged KV at each distinct departure. Its output matched exhaustive token execution on 1,000 seeded small states.
+
+For live evaluation we chose simultaneous waves with 2, 6 and 12 second deadlines. The primary outcome is correct responses by deadline divided by all offered requests. A decline, an error and a late answer each earn zero. The four policies use the same prompts and deadlines, with policy order rotated across waves. The idle comparison isolates the effect of accounting for earlier reservations.
