@@ -13,3 +13,7 @@ The earlier live and simulated rankings differ for stationary JSQ and slot-only 
 ## Prompt calibration
 
 Partition fitting and classification now use the same gate prompt. Reversing graded rows no longer moves the median. Rerunning both [phase maps](../results/phase-diagram.md) changed nine development and seven held-out assignments. The separately fitted information values have small reversals at some loads.
+
+## Keeping a fast answer
+
+The [answer-upgrade analysis](../results/answer-upgrades.md) solves the worst-case replacement problem and checks the formula against finite transport programs. The direct specialist had the best worst-case score at each of three measured-throughput proxies. These budgets reuse prior burst traffic. The replay cannot measure per-request end-to-end latency.
