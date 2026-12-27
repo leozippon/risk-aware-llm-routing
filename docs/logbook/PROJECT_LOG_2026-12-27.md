@@ -23,3 +23,7 @@ The [answer-upgrade analysis](../results/answer-upgrades.md) solves the worst-ca
 The independent replay on 26 waves of 16 requests exposed a loss from allocating deep caps in arrival order. At the fitted rates, guarded admission produced 126 timely correct answers and declined 50 requests. Reserving the shortest viable responses before upgrading produced 132 and declined none. The joint optimizer produced 136 and declined 13. The baseline without reasoning scored 132 with 57 late responses. With 40% longer decode steps it beat both alternatives. The replay treats truncated answers as wrong and assumes clipping preserves the earlier prefix.
 
 The original four-policy run uses source revision `ecc346a`. The follow-up compares cap zero, guarded admission, reserve-first and joint planning. Both use seed 42 and the same six waves. Paired comparisons require a complete set of matching waves.
+
+## Measurement checks
+
+Quota checks previously counted partial results when a storage scan timed out. The nested measurement now fails on a read error or timeout. A separate complete scan measured 52.21 GiB, below the unchanged 92 GiB staging guard.

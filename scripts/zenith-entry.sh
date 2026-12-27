@@ -30,7 +30,11 @@ check_quota() {
     gpfs_mounted /personal_fast_storage || die '/personal_fast_storage is not mounted as GPFS (wrong zone?)'
     local used_bytes hard_bytes limit_bytes
     used_bytes=$(find /personal_fast_storage -mindepth 1 -maxdepth 1 -not -name '.snapshots' -print0 2>/dev/null | \
-        xargs -0 -P 8 -I{} bash -c 'timeout 180 du -sxB1 "$1" 2>/dev/null | awk "NR==1 {print \$1}"' _ {} | \
+        xargs -0 -P 8 -I{} bash -o pipefail -c '
+            timeout 600 du -sxB1 "$1" | awk "NR==1 {print \$1}" || {
+                printf "quota usage read failed or timed out after 600 seconds\n" >&2
+                exit 1
+            }' _ {} | \
         awk '{s += $1} END {printf "%.0f\n", s + 0}') ||
         die 'failed to measure /personal_fast_storage usage'
     [[ $used_bytes =~ ^[0-9]+$ ]] || die "unexpected du output: $used_bytes"
