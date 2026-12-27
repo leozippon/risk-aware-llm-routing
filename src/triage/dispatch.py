@@ -48,11 +48,6 @@ def fit_scores(dev_run: Path) -> Scores:
     return scores
 
 
-def fit_menu(dev_run: Path) -> Menu:
-    """Use the development ranking without consulting held-out outcomes."""
-    return {domain: list(options) for domain, options in fit_scores(dev_run).items()}
-
-
 def plan_wave(
     offers: Sequence[Offer],
     *,

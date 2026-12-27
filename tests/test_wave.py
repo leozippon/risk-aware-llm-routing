@@ -8,6 +8,19 @@ from triage.physics import DEFAULT_PREFILL_RATE, StepLaw
 from triage.wave import joint_plan, reserve_first
 
 
+def test_joint_must_not_dispatch_a_wave_one_nanosecond_late() -> None:
+    # Two simultaneous completions take 1.50096 s with the 16-token prefill.
+    offers = [Offer("math", 8, 8, 1.500959999)] * 2
+    scores = {"math": {(0, 16): Fraction(1, 2)}}
+    try:
+        plan = joint_plan(offers, scores=scores, slots=2, pages=4, step_law=StepLaw(1 / 32, 1 / 32))
+    except RuntimeError as exc:
+        assert "infeasible plan" in str(exc)
+    else:
+        # A tighter MILP tolerance can find the feasible one-offer optimum directly.
+        assert plan.count((0, 16)) == 1 and plan.count(None) == 1
+
+
 def test_joint_trades_first_offers_depth_for_a_second_timely_answer() -> None:
     offers = [Offer("math", 8, 8, 2.3), Offer("mc", 8, 8, 1.8)]
     scores = {"math": {(0, 32): Fraction(7, 10), (0, 16): Fraction(6, 10)}, "mc": {(0, 16): Fraction(3, 10)}}

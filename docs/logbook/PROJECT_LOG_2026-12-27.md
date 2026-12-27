@@ -27,3 +27,7 @@ The original four-policy run uses source revision `ecc346a`. The follow-up compa
 ## Measurement checks
 
 Quota checks previously counted partial results when a storage scan timed out. The nested measurement now fails on a read error or timeout. A separate complete scan measured 52.21 GiB, below the unchanged 92 GiB staging guard.
+
+The integer solver accepted a constructed assignment one nanosecond beyond its deadline. The current solver rechecks every selected cap together against the model and fails on infeasibility. This post-solve check was added after the Zenith snapshots. All primary replay scores were unchanged.
+
+Ten further question and deadline reshuffles gave reserve-first 2.7 fewer timely correct answers on average than cap zero and 47.4 fewer misses. Joint planning averaged 0.2 more timely correct answers and 36.5 fewer misses. The [deadline analysis](../results/deadline-routing.md) reports the limits of these comparisons.

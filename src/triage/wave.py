@@ -87,7 +87,7 @@ def joint_plan(
     if not options:
         return plans
 
-    indices, actions, prompts, lengths, rewards = zip(*options)
+    indices, _, prompts, lengths, rewards = zip(*options)
     owners, prompt, length = np.array(indices), np.array(prompts), np.array(lengths)
     choices = np.equal.outer(np.arange(len(offers)), owners)
     rows = [*choices, np.ones(len(options))]
@@ -123,6 +123,20 @@ def joint_plan(
     )
     if not result.success:
         raise RuntimeError(f"joint wave optimization failed: {result.message}")
+    # A solver's feasibility tolerance can hide a missed deadline. Recheck
+    # all selected caps together with the full prefill pause before dispatch.
+    selected = []
     for col in np.flatnonzero(result.x > 0.5):
-        plans[owners[col]] = actions[col]
+        i, action, p, x, _ = options[col]
+        plans[i] = action
+        selected.append(Incumbent(p, x, offers[i].deadline))
+    if selected:
+        pause = sum(job.tokens for job in selected) / DEFAULT_PREFILL_RATE
+        candidate = selected.pop()
+        bound = max_output_cap(
+            selected, prompt_tokens=candidate.tokens, output_limit=candidate.remaining,
+            deadline=candidate.deadline, prefill=pause, slots=slots, pages=pages, step_law=step_law,
+        )
+        if bound < candidate.remaining:
+            raise RuntimeError("joint wave optimizer returned an infeasible plan")
     return plans
